@@ -117,6 +117,52 @@
     return m ? `<b>${esc(m[1])}</b><span>${esc(m[2])}</span>` : `<span>${esc(line)}</span>`;
   }
 
+  // ------------------------------------------------------------------ clickable options under a reply
+  /** Each suggestion is its own small box with a toggle mark: one click picks it and does it. */
+  function addChoices(list) {
+    const group = document.createElement('div');
+    group.className = 'choices';
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', 'Options');
+    list.forEach((c, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'choice';
+      b.style.animationDelay = `${i * 60}ms`;
+      b.setAttribute('aria-pressed', 'false');
+      if (c.hint) b.title = c.hint;
+      b.innerHTML = `<span class="mark" aria-hidden="true"></span><span class="txt"><b>${esc(c.label)}</b>` +
+        `${c.hint ? `<small>${esc(c.hint)}</small>` : ''}</span><span class="go-arrow" aria-hidden="true">${c.fill ? '✎' : '›'}</span>`;
+      b._choice = c;
+      group.appendChild(b);
+    });
+    stream.appendChild(group);
+    state.lastWho = null; state.lastRow = null;
+    scroll();
+  }
+  const mark = (b, on) => { b.classList.toggle('picked', on); b.setAttribute('aria-pressed', String(on)); };
+  /** A new message makes earlier options out of date: they stay visible but can no longer be clicked. */
+  function retireChoices() {
+    $$('.choices:not(.retired)', stream).forEach((g) => {
+      g.classList.add('retired');
+      $$('.choice', g).forEach((b) => { b.disabled = true; });
+    });
+  }
+  function pick(btn) {
+    const c = btn._choice;
+    if (!c || state.busy) return;
+    const group = btn.closest('.choices');
+    if (c.fill) {                                    // the user finishes the sentence; a second click takes it back
+      const on = !btn.classList.contains('picked');
+      $$('.choice', group).forEach((b) => mark(b, b === btn && on));
+      input.value = on ? c.fill : '';
+      autosize(); scroll(); input.focus(); input.setSelectionRange(input.value.length, input.value.length);
+      return;
+    }
+    mark(btn, true);
+    submit(c.send, { shown: c.label, followup: c.followup || 'exact' });
+  }
+
   async function deliver(e) {
     const parts = chunks(e.report);
     const [kind, label] = OUTCOME[e.outcome] || ['warn', e.outcome || 'Done'];
@@ -135,6 +181,7 @@
       const row = addRow({ who: 'in', html });
       if (basis) { const bubble = row && row.querySelector('.bubble'); if (bubble) bubble._basis = basis; }
     }
+    if (e.choices && e.choices.length) addChoices(e.choices);
   }
 
   function addApproval(e) {
@@ -196,7 +243,7 @@
       if (!state.liveOpen) $('#pull').classList.add('alert');
     }
   }
-  function liveBadge(on) { const b = $('#live-badge'); b.className = `badge ${on ? 'live' : 'idle'}`; b.textContent = on ? 'Live' : 'Last run'; }
+  function liveBadge(on) { const b = $('#live-badge'); b.className = `badge ${on ? 'running' : 'idle'}`; b.textContent = on ? 'Live' : 'Last run'; }
   async function toggleLive(force) {
     const want = force === undefined ? !state.liveOpen : force;
     if (state.liveBusy || want === state.liveOpen) return;
@@ -246,7 +293,7 @@
     return cards.length ? cards[cards.length - 1] : null;
   }
 
-  async function submit(text) {
+  async function submit(text, opts = {}) {
     text = (text || input.value).trim();
     if (!text || state.busy) return;
     const card = openCard();
@@ -258,10 +305,11 @@
     input.value = ''; autosize();
     $('#suggest').innerHTML = '';
     state.userMsgs++;
-    const row = addRow({ who: 'out', html: md(text) });
+    retireChoices();
+    const row = addRow({ who: 'out', html: md(opts.shown || text) });      // a clicked option shows its short label
     state.ticks = row.querySelector('.ticks');
     state.steps = []; setBusy(true); typingOn();
-    const r = await call('send', text);
+    const r = await call('send', text, opts.followup || '');
     if (r && r.ok === false) { typingOff(); setBusy(false); addRow({ who: 'in', html: md('I am still working on your last request. One moment.') }); }
     else if (r === null) { typingOff(); setBusy(false); addRow({ who: 'in', html: md('I cannot reach my engine from this preview.') }); }
   }
@@ -308,6 +356,7 @@
     if (t.hasAttribute && t.hasAttribute('data-close')) return closeSheets();
     if (t.dataset && t.dataset.try) { closeSheets(); input.value = t.dataset.try; autosize(); return submit(); }
     if (t.dataset && t.dataset.act !== undefined) return decide(t);
+    if (t.classList && t.classList.contains('choice')) return pick(t);
     if (t.hasAttribute && t.hasAttribute('data-steps')) {
       const b = t.closest('.bubble'); let box = b.querySelector('.steps');
       if (box) { box.remove(); return; }

@@ -26,6 +26,7 @@ from appconfig import cfg
 from safety import policy
 from safety.policy import PolicyError, ToolRunner
 from tools import browser as browser_tools
+from agent import choices
 from tools import tickets
 from tools import printing
 from tools.desktop import clean_url
@@ -465,6 +466,28 @@ _WANTS_CHANGE = re.compile(r"\b(clean|clear|delete|remove|free\s+up|fix|repair|c
                            re.IGNORECASE)
 
 
+_CLOSE_EXACT = re.compile(r"^\s*close\s+(.{1,80}?)\s+\(pid\s+(\d{1,7})\)[\s.!]*$", re.IGNORECASE)
+
+
+def close_target(request: str) -> tuple[str, int] | None:
+    m = _CLOSE_EXACT.match(request or "")
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def close_proposal(name: str, pid: int) -> dict:
+    try:
+        running = psutil.Process(pid).name()
+    except psutil.Error:
+        running = ""
+    if running.lower() != name.lower():
+        return {"diagnosis": f"{name} (process {pid}) is not running any more, so there is nothing to close.",
+                "fix": None, "reason": ""}
+    summary, changes = _describe("close_process", {"pid": pid}, {})
+    return {"diagnosis": f"{running} is running as process {pid}.", "reason": "", "fix": "close_process",
+            "summary": summary, "what_changes": changes, "risk": TOOLS["close_process"].risk,
+            "steps": [{"tool": "close_process", "args": {"pid": pid}, "label": summary}]}
+
+
 def only_asks(request: str) -> bool:
     """True when the user only wants to know something (no fix asked for)."""
     text = request.strip()
@@ -619,14 +642,19 @@ def access_proposal(out: dict) -> dict:
     if out.get("odc") == "unknown":
         known = ", ".join(out.get("known_odcs") or [])
         want = f" You want the printers of {name}." if name else ""
+        mine = [choices.send(f"I sit in {k}", f"I sit in {k}", "", "choice") for k in (out.get("known_odcs") or [])[:4]]
         return {"diagnosis": f"I could not tell which ODC you sit in.{want} Tell me your ODC (for example: {known}) and, if you know "
-                             "them, your floor and seat, and I will give you the exact steps.", "fix": None, "reason": ""}
+                             "them, your floor and seat, and I will give you the exact steps.", "fix": None, "reason": "", "choices": mine}
     if out.get("target_odc") == "unknown":
         known = ", ".join(out.get("known_odcs") or [])
-        return {"diagnosis": f"Which ODC's printer do you want to use? The ODCs I know are: {known}.", "fix": None, "reason": ""}
+        theirs = [choices.send(f"{k} printers", f"I want to use the {k} printers", "", "choice")
+                  for k in (out.get("known_odcs") or [])[:4]]
+        return {"diagnosis": f"Which ODC's printer do you want to use? The ODCs I know are: {known}.", "fix": None,
+                "reason": "", "choices": theirs}
     if out.get("access") == "same_odc":
         return {"diagnosis": f"{name} is your own ODC, so its printers are already yours. Ask me \"which printer should I use?\" "
-                             "and I will show which ones are ready on this computer.", "fix": None, "reason": ""}
+                             "and I will show which ones are ready on this computer.", "fix": None, "reason": "",
+                "choices": [choices.send("Which printer should I use?", "Which printer should I use?")]}
     parts = []
     if out.get("access") == "not_possible":
         parts.append(f"**{name} printers**\n{out.get('why', '')} ({sop})")
@@ -645,7 +673,11 @@ def access_proposal(out: dict) -> dict:
         lines = [f"- {u['printer']}: {u.get('where', '')} ({_STATUS_WORD.get(u.get('status'), u.get('status'))})" for u in use]
         lines += [f"- {d}" for d in devices]
         parts.append("**Use these meanwhile (your own ODC)**\n" + "\n".join(lines))
-    return {"diagnosis": "\n\n".join(parts), "fix": None, "reason": "", "access_rules": True}
+    buttons = [choices.send("Which printer can I use now?", "Which printer should I use?", "Your own ODC's printers")]
+    if out.get("access") != "not_possible":
+        buttons.insert(0, choices.fill("Raise the request", f"Raise a request for access to the {name} printers because ",
+                                       "Add your reason, then send"))
+    return {"diagnosis": "\n\n".join(parts), "fix": None, "reason": "", "access_rules": True, "choices": buttons}
 
 
 def chat_reply(request: str, history: list | None = None) -> str:
@@ -1138,15 +1170,20 @@ class ComputerUse:
             return None
         return {"task": "open_file", "file": m.group(2).strip(" .?!"), "reason": ""}
 
+    @staticmethod
+    def _file_choices(verb: str, paths: list) -> list[dict]:
+        return [choices.send(f"{p.name} ({p.parent.name})", f'{verb} this file: "{p}"', str(p)) for p in paths[:4]]
+
     def plan_open_file(self, choice: dict) -> dict:
         from tools import pdfprint
-        ranked = pdfprint._ranked(choice["file"], kinds=None)
+        direct = pdfprint._usable_path(choice["file"], kinds=None)
+        ranked = [(10.0, direct)] if direct else pdfprint._ranked(choice["file"], kinds=None)
         top = [p for s, p in ranked if ranked and ranked[0][0] - s < 0.05][:4]
         if not top:
             return {"diagnosis": f"I couldn't find a file called '{choice['file']}'. What's it called?", "fix": None, "reason": ""}
         if len(top) > 1 and not pdfprint.type_hint(choice["file"]):
             return {"diagnosis": "I found more than one: " + ", ".join(p.name for p in top) + ". Which one should I open?",
-                    "fix": None, "reason": ""}
+                    "fix": None, "reason": "", "choices": self._file_choices("Open", top)}
         target = top[0]
         return {"diagnosis": f"Found it: {target.name} in {target.parent}.", "fix": "computer_use_task", "reason": "",
                 "risk": policy.R1, "summary": f"Open {target.name}",
@@ -1158,7 +1195,8 @@ class ComputerUse:
         """Delete one file: find it, say exactly which one, move it to the Recycle Bin after OK."""
         from tools import pdfprint
         phrase = choice["file"]
-        ranked = pdfprint._ranked(phrase, kinds=None)
+        direct = pdfprint._usable_path(phrase, kinds=None)
+        ranked = [(10.0, direct)] if direct else pdfprint._ranked(phrase, kinds=None)
         say = lambda text: {"diagnosis": text, "fix": None, "reason": ""}      # noqa: E731
         if not ranked:
             return say(f"I looked through your folders and drives but couldn't find a file called '{phrase}'. "
@@ -1166,7 +1204,8 @@ class ComputerUse:
         top = [p for s, p in ranked if ranked[0][0] - s < 0.05][:4]
         if len(top) > 1 and not pdfprint.type_hint(phrase):
             names = ", ".join(f"{p.name} ({p.parent.name})" for p in top)
-            return say(f"I found more than one: {names}. Which one should I delete?")
+            return {**say(f"I found more than one: {names}. Which one should I delete?"),
+                    "choices": self._file_choices("Delete", top)}
         target = top[0]
         where = target.parent
         return {
@@ -1226,10 +1265,53 @@ class ComputerUse:
             return None
         return {"task": "save_as_pdf", "file": phrase, "folder": folder, "reason": ""}
 
+    # what the file buttons send: the full path, so two files with the same name cannot be mixed up
+    _EXACT_FILE = re.compile(r'^(delete|open|save as pdf) this file: "([^"]{3,400})"$', re.IGNORECASE)
+
+    def _exact_pick(self, text: str) -> dict | None:
+        m = self._EXACT_FILE.match(text)
+        if not m:
+            return None
+        task = {"delete": "delete_file", "open": "open_file", "save as pdf": "save_as_pdf"}[m.group(1).lower()]
+        return {"task": task, "file": m.group(2), "folder": "", "reason": ""}
+
+    # "open storage settings": the Windows Settings page of that name, not a website
+    _SETTINGS = re.compile(r"^\s*" + _PREFIX + r"(?:open|show(?:\s+me)?|go\s+to)\s+(?:my\s+|the\s+)?"
+                           r"(?:([a-z][a-z &-]{1,40}?)\s+)?settings(?:\s+(?:page|app))?[\s.!?]*$", re.IGNORECASE)
+    _SETTINGS_NAMES = {"wi fi": "wifi", "printer": "printers", "update": "windows_update", "app": "apps",
+                       "sign in": "sign_in_options", "disk": "disks_and_volumes", "disks": "disks_and_volumes"}
+
+    def _settings_pick(self, text: str) -> dict | None:
+        from tools.settings import PAGES
+        m = self._SETTINGS.match(text)
+        if not m:
+            return None
+        name = " ".join((m.group(1) or "").lower().replace("-", " ").split())
+        if name in ("", "windows", "system", "pc", "computer"):
+            return {"task": "open_settings", "page": "home", "reason": ""}
+        if name.replace(" ", "_") not in PAGES:
+            name = name.removeprefix("windows ")                       # "windows sound settings"
+        page = self._SETTINGS_NAMES.get(name, name.replace(" ", "_"))
+        return {"task": "open_settings", "page": page, "reason": ""} if page in PAGES else None
+
+    def plan_open_settings(self, page: str) -> dict:
+        label = "Windows Settings app" if page == "home" else f"{page.replace('_', ' ')} settings"
+        return {
+            "diagnosis": f"I can open the {label} for you.", "fix": "computer_use_task", "reason": "", "risk": policy.R1,
+            "summary": f"Open the {label}",
+            "what_changes": "The Windows Settings app opens on that page. Nothing is changed.",
+            "steps": [{"tool": "open_settings_page", "args": {"page": page}, "domain": "settings",
+                       "label": f"Open the {label}"}],
+            "expected_file": None, "verify": "steps_ok",
+        }
+
     def quick_pick(self, request: str) -> dict | None:
         """Recognise "open <site/app>" and "install <catalogue program>" without a model call. None = not one of these."""
         text = request.strip()
         low = text.lower()
+        exact = self._exact_pick(text) or self._settings_pick(text)
+        if exact:
+            return exact
         note = self._note_pick(text) or self._compose_pick(text)   # first: "write the steps to install X in notepad"
         if note:
             return note
@@ -1410,7 +1492,8 @@ class ComputerUse:
         if source is None:
             if found:
                 names = ", ".join(p.name for p in found)
-                return say(f"I found a few files that could be '{phrase}': {names}. Which one should I turn into a PDF?")
+                return {**say(f"I found a few files that could be '{phrase}': {names}. Which one should I turn into a PDF?"),
+                        "choices": self._file_choices("Save as PDF", found)}
             return say(f"I looked through your folders and drives but couldn't find anything called '{phrase}'. "
                        "What's the file called? Even part of the name is enough.")
         ext = source.suffix.lower()

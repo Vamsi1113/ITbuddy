@@ -80,10 +80,11 @@ def needs_context(request: str, history: list[dict] | None) -> bool:
     return bool(_STRONG_REFERENCE.search(request))
 
 
-def standalone(request: str, history: list[dict] | None) -> str:
+def standalone(request: str, history: list[dict] | None, force: bool = False) -> str:
     """Rewrite a follow-up into a request that makes sense on its own. Returns the request unchanged when it
-    already does, when there is no history, or when the model fails (memory must never break a request)."""
-    if not needs_context(request, history):
+    already does, when there is no history, or when the model fails (memory must never break a request).
+    force: the message is known to answer Tobi's last question, whatever its words."""
+    if not history or not (force or needs_context(request, history)):
         return request
     from agent import prompts
     from agent.llm import ModelError, ask_json

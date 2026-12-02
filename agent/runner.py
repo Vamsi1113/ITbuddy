@@ -24,12 +24,13 @@ def _drive(graph, payload, task_id: str, on_status: Callable[[dict], None] | Non
 
 
 def start(graph, request: str, on_status=None, task_id: str | None = None, mode: str | None = None,
-          history: list | None = None) -> dict:
+          history: list | None = None, followup: str | None = None) -> dict:
     """mode="autopilot" sends the request to the general agent instead of letting the router choose.
-    history: the earlier turns of this chat ([{"role": "user"|"assistant", "text"}]), so follow-ups are understood."""
+    history: the earlier turns of this chat ([{"role": "user"|"assistant", "text"}]), so follow-ups are understood.
+    followup: set for a clicked option, "exact" (a complete request) or "choice" (an answer to Tobi's question)."""
     task_id = task_id or new_task_id()
     payload = {"task_id": task_id, "request": request, **({"mode": mode} if mode else {}),
-               **({"history": list(history)} if history else {})}
+               **({"history": list(history)} if history else {}), **({"followup": followup} if followup else {})}
     return _drive(graph, payload, task_id, on_status)
 
 

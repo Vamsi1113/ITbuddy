@@ -165,7 +165,7 @@ SETTINGS = {
 
 # Settings pages the agent may open for the user (ms-settings: links only).
 PAGES = {
-    "developers": "ms-settings:developers", "display": "ms-settings:display", "sound": "ms-settings:sound",
+    "home": "ms-settings:", "developers": "ms-settings:developers", "display": "ms-settings:display", "sound": "ms-settings:sound",
     "network": "ms-settings:network", "wifi": "ms-settings:network-wifi", "vpn": "ms-settings:network-vpn",
     "proxy": "ms-settings:network-proxy", "bluetooth": "ms-settings:bluetooth", "printers": "ms-settings:printers",
     "windows_update": "ms-settings:windowsupdate", "apps": "ms-settings:appsfeatures",

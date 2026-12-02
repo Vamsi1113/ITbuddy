@@ -5,7 +5,7 @@ from agent import prompts
 from agent.llm import ask_json
 import re
 
-from agent.specialists import COMPUTER_USE, DOMAINS
+from agent.specialists import COMPUTER_USE, DOMAINS, close_target
 from tools import printing
 
 AGENTS = tuple(DOMAINS)
@@ -75,8 +75,17 @@ _HOW_ANYWHERE = re.compile(r"(?<!\w)how\s+(?:do|can|could|to|should|would)(?!\w)
                            re.IGNORECASE)
 
 
+# The ticket desk's own requests (also what the "Raise a ticket" and "Check ticket status" buttons send).
+_TICKET_DESK = re.compile(r"^\s*(?:raise\s+a\s+ticket\s+for\s+it(?!\w)|show\s+(?:me\s+)?my\s+tickets(?!\w)|"
+                          r"(?:what\s+is\s+the\s+)?status\s+of\s+(?:ticket\s+)?[a-z]{2,5}-\d+)", re.IGNORECASE)
+
+
 def fast_route(request: str) -> dict | None:
     """Obvious requests are routed in Python, so a small model cannot send "open YouTube" to the knowledge base."""
+    if _TICKET_DESK.match(request):                       # first: the ticket's description may mention anything
+        return {"agent": "it_request", "question": ""}
+    if close_target(request):
+        return {"agent": "performance", "question": ""}
     if COMPUTER_USE.quick_pick(request):
         return {"agent": "computer_use", "question": ""}
     if re.search(r"(?<!\w)(power ?shell|servicenow|intune)(?!\w)", request, re.IGNORECASE):

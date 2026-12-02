@@ -13,7 +13,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from agent import autopilot, basis, live, memory, router, specialists, voice
+from agent import autopilot, basis, choices, live, memory, router, specialists, voice
 from agent.llm import ModelError
 from agent.specialists import COMPUTER_USE, DOMAINS, LABELS
 from appconfig import cfg, data_path
@@ -41,6 +41,9 @@ class State(TypedDict, total=False):
     cu_choice: dict        # Computer Use: the task already picked while routing
     history: list          # earlier turns of this chat [{"role": "user"|"assistant", "text"}]
     original_request: str  # what the user typed, before a follow-up was made standalone
+    followup: str          # a clicked option: "exact" (use as is) | "choice" (an answer to Tobi's question)
+    choices: list          # the clickable options under the reply (see agent/choices.py)
+    chat_text: str         # the reply as shown next to those options (without a list the buttons repeat)
     report: str
     error: str
     basis: list            # the short "Steps taken" lines: the rules, sources and checks behind the answer
@@ -102,10 +105,12 @@ def route_node(state: State) -> dict:
     request, secret_found = redact(state["request"])
     original = request
     history = state.get("history") or []
-    if memory.needs_context(request, history):
+    followup = state.get("followup")
+    answers_tobi = followup == "choice" and bool(history)                 # a clicked answer to Tobi's own question
+    if followup != "exact" and (answers_tobi or memory.needs_context(request, history)):
         # a follow-up ("close the biggest one"): make it a complete request from the earlier conversation
         _emit(None, "Reading the earlier conversation")
-        request, more_secrets = redact(memory.standalone(request, history))
+        request, more_secrets = redact(memory.standalone(request, history, force=answers_tobi))
         secret_found = secret_found or more_secrets
         if request != original:
             _emit(None, f"Understood as: {request[:120]}")
@@ -173,11 +178,23 @@ def diagnose_node(state: State) -> dict:
             return _service_desk(state)
         if agent == "devices" and (printing.is_print_problem(state["request"]) or printing.is_print_status(state["request"])):
             return _diagnose_printing(state)
+        if agent == "performance" and specialists.close_target(state["request"]):
+            return _close_one(state, *specialists.close_target(state["request"]))
         if agent in ("performance", "storage") and specialists.memory_is_unclear(state["request"]):
             return _memory_overview(state)
         return _diagnose(state, DOMAINS[agent])
     except (ModelError, PolicyError) as e:
         return {"outcome": "error", "error": str(e)}
+
+
+def _close_one(state: State, name: str, pid: int) -> dict:
+    runner = _runner(state, "performance")
+    health = _run(runner, "get_system_health", {})                      # the "before" numbers for the re-check
+    proposal = specialists.close_proposal(name, pid)
+    audit.log_event(state["task_id"], "proposal", agent="performance", tool=proposal.get("fix"),
+                    detail={"diagnosis": proposal["diagnosis"]})
+    return {"diagnostics": {"get_system_health": health}, "proposal": proposal, "tool_calls": runner.calls_made,
+            **({} if proposal["fix"] else {"outcome": "no_action"})}
 
 
 def _memory_overview(state: State) -> dict:
@@ -303,6 +320,8 @@ def _diagnose_computer_use(state: State) -> dict:
                 choice = {**choice, "text": wrote["text"], "intro": wrote["intro"],
                           "filename": choice.get("filename") or wrote["title"]}
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_write_note(choice)}
+        if choice["task"] == "open_settings":
+            return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_settings(choice["page"])}
         if choice["task"] == "open_folder":
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_folder(choice["folder"])}
         if choice["task"] == "open_file":
@@ -439,15 +458,6 @@ def verify_node(state: State) -> dict:
     return out
 
 
-def _alternatives(agent: str) -> str:
-    return {
-        "performance": "Other options: save your work and close the app yourself, restart the computer, or ask me to raise a ticket.",
-        "storage": "Other options: empty the Recycle Bin, move large files to a network or cloud folder, or ask me to raise a ticket.",
-        "network": "Other options: turn Wi-Fi off and on, restart the computer, or ask me to raise a ticket.",
-        "computer_use": "You can do the task by hand, or ask again with different wording.",
-    }.get(agent, "You can make the change yourself, or ask me to raise a ticket for IT.")
-
-
 def _ticket_line(ticket: dict | None) -> str:
     if not ticket:
         return ""
@@ -461,6 +471,7 @@ def report_node(state: State) -> dict:
     proposal = state.get("proposal") or {}
     ticket = state.get("ticket")
     parts = []
+    options, shown = [], ""
     if outcome == "escalated" and not proposal:
         parts.append(f"I can't do this myself. {state.get('error')}.")
         parts.append(_ticket_line(ticket))
@@ -482,7 +493,11 @@ def report_node(state: State) -> dict:
             parts.append("No problem! Just ask if you need anything else.")
             outcome = "chat"                          # a "no thanks" to a small offer: a plain reply, no status badge
         elif outcome == "rejected":
-            parts.append(voice.declined() + " " + _alternatives(agent))
+            options = choices.after_no(agent, proposal, state.get("request", ""))
+            lead = voice.declined() + (" Here's what I can do instead:" if options else " Just ask if you need anything else.")
+            shown = lead
+            # the full text lists them too: for the chat history, the audit log and screens without buttons
+            parts.append("\n".join([lead] + [f"- {c['label']}" for c in options]))
         elif outcome in ("fixed", "done", "not_fixed"):
             # the diagnosis was already on the approval card: now just say what happened, like a person would
             failed = [r for r in state.get("fix_results", []) if r.get("ok") is False]
@@ -495,17 +510,24 @@ def report_node(state: State) -> dict:
                     parts.append(_ticket_line(ticket))
         else:
             parts.append(proposal.get("diagnosis", ""))
-    if state.get("secret_found"):
-        parts.append("⚠️ Your message contained what looks like a password or key. I removed it before reading "
-                     "or logging the message. Never share passwords in chat; if it was real, change it now.")
     report = "\n\n".join(p.strip() for p in parts if p and p.strip())
+    try:
+        if not options:
+            options, shown = choices.build(state, outcome, report)
+    except Exception:                  # the buttons are an extra: they must never break an answer
+        options, shown = [], ""
+    shown = shown or report
+    if state.get("secret_found"):
+        warning = ("⚠️ Your message contained what looks like a password or key. I removed it before reading "
+                   "or logging the message. Never share passwords in chat; if it was real, change it now.")
+        report, shown = f"{report}\n\n{warning}".strip(), f"{shown}\n\n{warning}".strip()
     audit.log_event(state["task_id"], "report", agent=agent, detail={"outcome": outcome, "report": report})
     audit.finish_task(state["task_id"], agent, outcome, report)
     try:
         lines = basis.build({**state, "outcome": outcome})
     except Exception:                  # the explanation must never break an answer
         lines = []
-    return {"report": report, "outcome": outcome, "basis": lines}
+    return {"report": report, "outcome": outcome, "basis": lines, "choices": options, "chat_text": shown}
 
 
 # ---------------------------------------------------------------------------

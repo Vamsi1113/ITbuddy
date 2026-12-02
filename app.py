@@ -172,7 +172,16 @@ def render_message(msg: dict, index: int) -> None:
                     st.markdown(line)
         if msg.get("outcome"):
             st.markdown(f"**{OUTCOME_LABELS.get(msg['outcome'], msg['outcome'])}**")
-        st.markdown(msg["content"])
+        latest = index == len(st.session_state.messages) - 1
+        st.markdown((msg.get("chat_text") if latest and msg.get("choices") else None) or msg["content"])
+        if latest and msg.get("choices"):
+            for i, c in enumerate(msg["choices"]):          # the suggested next steps, as buttons
+                if c.get("send") and st.button(c["label"], key=f"opt{index}_{i}", help=c.get("hint") or None):
+                    st.session_state.queued_prompt = c["send"]
+                    st.session_state.queued_followup = c.get("followup")
+                    st.rerun()
+                elif c.get("fill"):
+                    st.caption(f"{c['label']}: type \"{c['fill'].strip()} …\"")
         if msg.get("comparison"):
             st.markdown("**Before and after**")
             render_comparison(msg["comparison"])
@@ -196,6 +205,7 @@ def finish(result: dict, steps: list[str]) -> None:
             "role": "assistant", "content": state.get("report", ""), "outcome": state.get("outcome"),
             "comparison": state.get("comparison"), "steps": steps, "task_id": result["task_id"],
             "basis": state.get("basis") or [],
+            "choices": state.get("choices") or [], "chat_text": state.get("chat_text"),
         })
         st.session_state.pending = None
 
@@ -266,6 +276,7 @@ def chat_page() -> None:
 
     prompt = st.chat_input("Describe your problem, for example: My computer is very slow")
     prompt = st.session_state.pop("queued_prompt", None) or prompt
+    followup = st.session_state.pop("queued_followup", None)
     if not st.session_state.messages:
         cols = st.columns(3, gap="medium")
         for g, (title, blurb, examples) in enumerate(EXAMPLE_GROUPS):
@@ -283,7 +294,7 @@ def chat_page() -> None:
             result, steps = run_with_status(
                 "Starting", lambda cb: runner.start(
                     get_graph(), prompt, cb, mode="autopilot" if st.session_state.get("autopilot") else None,
-                    history=chat_history()), None, dock)
+                    history=chat_history(), followup=followup), None, dock)
         finish(result, steps)
         st.rerun()
 

@@ -101,8 +101,9 @@ class Api:
         }
 
     # ------------------------------------------------------------------ chat
-    def send(self, text: str) -> dict:
-        """Start a request. Returns at once; the answer arrives as events."""
+    def send(self, text: str, followup: str = "") -> dict:
+        """Start a request. Returns at once; the answer arrives as events.
+        followup: set when the user clicked an option ("exact" or "choice", see agent/choices.py)."""
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "empty"}
@@ -116,7 +117,8 @@ class Api:
         mode = "autopilot" if self._autopilot else None
         history = self._memory.turns()
         self._memory.add("user", text)
-        self._spawn(lambda cb: runner.start(self._get_graph(), text, cb, mode=mode, history=history))
+        clicked = followup if followup in ("exact", "choice") else None
+        self._spawn(lambda cb: runner.start(self._get_graph(), text, cb, mode=mode, history=history, followup=clicked))
         return {"ok": True}
 
     def new_chat(self) -> bool:
@@ -155,7 +157,8 @@ class Api:
                     state = result["state"]
                     self._memory.add("assistant", state.get("report", ""))
                     self._push(type="done", task_id=result["task_id"], outcome=state.get("outcome"),
-                               report=state.get("report", ""), comparison=state.get("comparison") or [],
+                               report=state.get("chat_text") or state.get("report", ""),
+                               choices=state.get("choices") or [], comparison=state.get("comparison") or [],
                                basis=state.get("basis") or [])
                     self._note_unread()
             except Exception as e:           # never leave the page waiting
