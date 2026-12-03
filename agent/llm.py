@@ -81,11 +81,12 @@ class NvidiaChat:
             out.append({"role": role.get(m.type, "user"), "content": text})
         return out
 
-    def invoke(self, messages):
+    def invoke(self, messages, model: str | None = None):
+        """model: try this model first (for example a faster one for quick steps), then the configured ones."""
         body = {"messages": self._to_dicts(messages), "max_tokens": self.max_tokens,
                 "temperature": self.temperature, "stream": False, **self.extra}
         last = "no model configured"
-        for model in self.models:
+        for model in ([model] if model else []) + [m for m in self.models if m != model]:
             for attempt in range(4):
                 try:
                     r = requests.post(f"{self.base_url}/chat/completions", headers=self._headers(),
@@ -126,11 +127,12 @@ def describe_model() -> str:
     return f"{cfg('model', 'name')} (local Ollama)"
 
 
-def _invoke(messages):
-    """One model call through the active provider, with the optional local fallback for cloud failures."""
+def _invoke(messages, model: str | None = None):
+    """One model call through the active provider, with the optional local fallback for cloud failures.
+    model: a preferred cloud model for this call (ignored for the local provider)."""
     primary = get_llm()
     try:
-        return primary.invoke(messages)
+        return primary.invoke(messages, model=model) if (model and provider() == "nvidia") else primary.invoke(messages)
     except ModelError as e:                                  # the cloud client reports its failures this way
         if provider() != "nvidia" or not cfg("model", "nvidia", "fallback_to_ollama", default=True):
             raise ModelError(f"Could not reach the cloud model ({e})") from e
@@ -169,7 +171,7 @@ def _parse(text: str) -> dict:
     return data
 
 
-def ask_json(system: str, user: str, validate: Callable[[dict], dict]) -> dict:
+def ask_json(system: str, user: str, validate: Callable[[dict], dict], model: str | None = None) -> dict:
     """One model call that must return a JSON object accepted by `validate`.
 
     `validate` returns the cleaned dict or raises ValueError. A malformed reply is
@@ -179,7 +181,7 @@ def ask_json(system: str, user: str, validate: Callable[[dict], dict]) -> dict:
     messages = [SystemMessage(system), HumanMessage(user)]
     last_problem = ""
     for attempt in range(retries + 1):
-        reply = _invoke(messages)
+        reply = _invoke(messages, model)
         try:
             return validate(_parse(reply.content))
         except (ValueError, KeyError, TypeError) as e:

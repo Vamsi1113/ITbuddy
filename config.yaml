@@ -28,6 +28,22 @@ model:
   reasoning: null
   request_timeout_seconds: 180
 
+guide:
+  # After Tobi opens a page (password reset, a Settings page) it reads that window as text and tells the user each
+  # next step. Read-only: nothing is clicked or typed, and password boxes are never read.
+  enabled: true
+  poll_seconds: 1.5           # how often the window is read again
+  read_seconds: 4             # time budget for reading one window
+  timeout_minutes: 10         # stop guiding after this long
+  max_steps: 25
+  step_seconds: 15          # longest wait for the model on one step, then "still reading this page"
+  picture_step_seconds: 30  # the same when the step is read from a picture of the window
+  min_seconds_between_steps: 6   # do not post a new step more often than this while the screen keeps changing
+  thin_page_items: 6        # fewer readable items than this: wait for the page, then look at a picture of the window
+  screenshot_fallback: true # the picture is of that window only, password boxes blacked out, sent to the model above
+  model: nvidia/nemotron-3.5-super-vl-120b-a12b   # a fast model for each step (about 4 s); the main model needs ~20 s
+  browser_toolbar_px: 110     # height of the browser's own toolbar, ignored when reading a web page
+
 limits:
   max_tool_calls_per_request: 10
   tool_timeout_seconds: 30

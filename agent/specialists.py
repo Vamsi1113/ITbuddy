@@ -398,7 +398,7 @@ def next_step_offer(raw, diagnosis: str = "") -> dict:
         ask = f"Want me to open {what} for you?"
     return {"fix": "computer_use_task", "risk": policy.R1, "summary": summary, "offer": True, "ask": ask,
             "what_changes": "Nothing on your computer is changed.", "steps": [step], "expected_file": None,
-            "verify": "steps_ok"}
+            "verify": "steps_ok", **({"guide": {"flow": "settings", "window": r"^settings$"}} if step["tool"] == "open_settings_page" else {})}
 
 
 def answer(domain: Domain, request: str, diagnostics: dict) -> dict:
@@ -1294,6 +1294,25 @@ class ComputerUse:
         page = self._SETTINGS_NAMES.get(name, name.replace(" ", "_"))
         return {"task": "open_settings", "page": page, "reason": ""} if page in PAGES else None
 
+    def plan_guided(self, key: str) -> dict:
+        """Open the page for a guided task and stay with the user through it (agent/guided.py)."""
+        from agent.guided import GUIDED
+        item = GUIDED[key]
+        tool, args = item["open"]
+        domain = "settings" if tool == "open_settings_page" else "computer_use"
+        label = item["label"]
+        return {
+            "diagnosis": f"{item['intro']}\n\nI'll open {label} and tell you each next step as you go, following our "
+                         f"{item['sop']} SOP.",
+            "fix": "computer_use_task", "reason": "", "risk": policy.R1, "offer": True,
+            "ask": f"Shall I open {label} and guide you through it?",
+            "summary": f"Open {label}",
+            "what_changes": "The page opens. Nothing is changed: you make each change yourself, with Tobi guiding.",
+            "steps": [{"tool": tool, "args": dict(args), "domain": domain, "label": f"Open {label}"}],
+            "expected_file": None, "verify": "steps_ok",
+            "guide": {"flow": key, "window": item["window"], "sop": item["sop"], "title": item["title"]},
+        }
+
     def plan_open_settings(self, page: str) -> dict:
         label = "Windows Settings app" if page == "home" else f"{page.replace('_', ' ')} settings"
         return {
@@ -1302,7 +1321,7 @@ class ComputerUse:
             "what_changes": "The Windows Settings app opens on that page. Nothing is changed.",
             "steps": [{"tool": "open_settings_page", "args": {"page": page}, "domain": "settings",
                        "label": f"Open the {label}"}],
-            "expected_file": None, "verify": "steps_ok",
+            "expected_file": None, "verify": "steps_ok", "guide": {"flow": "settings", "window": r"^settings$"},
         }
 
     def quick_pick(self, request: str) -> dict | None:
@@ -1312,6 +1331,10 @@ class ComputerUse:
         exact = self._exact_pick(text) or self._settings_pick(text)
         if exact:
             return exact
+        from agent import guided
+        task = guided.pick(text)
+        if task:                                   # "set up MFA", "turn on out of office": open the page and guide
+            return {"task": "guided", "key": task, "reason": ""}
         note = self._note_pick(text) or self._compose_pick(text)   # first: "write the steps to install X in notepad"
         if note:
             return note
@@ -1549,7 +1572,7 @@ class ComputerUse:
             "what_changes": "The Settings app opens on Sign-in options. Nothing is changed.",
             "steps": [{"tool": "open_settings_page", "args": {"page": "sign_in_options"}, "domain": "settings",
                        "label": "Open Settings → Accounts → Sign-in options"}],
-            "expected_file": None, "verify": "steps_ok",
+            "expected_file": None, "verify": "steps_ok", "guide": {"flow": "settings", "window": r"^settings$"},
         }
 
     def plan_open_app(self, app: str) -> dict:
@@ -1577,6 +1600,8 @@ class ComputerUse:
             "steps": [{"tool": "start_password_reset", "args": {}, "domain": "directory",
                        "label": "Open the password reset page"}],
             "expected_file": None, "verify": "steps_ok",
+            "guide": {"flow": "password_reset", "window": r"password reset|reset your password|get back into|sspr",
+                      "sop": "SOP-IT-GDE-001"},
         }
 
     def plan_install(self, package: str) -> dict:

@@ -44,6 +44,7 @@ class State(TypedDict, total=False):
     followup: str          # a clicked option: "exact" (use as is) | "choice" (an answer to Tobi's question)
     choices: list          # the clickable options under the reply (see agent/choices.py)
     chat_text: str         # the reply as shown next to those options (without a list the buttons repeat)
+    guide: dict            # after a page was opened: {"flow", "window", "goal"} so the app can guide the user through it
     report: str
     error: str
     basis: list            # the short "Steps taken" lines: the rules, sources and checks behind the answer
@@ -100,6 +101,20 @@ def _open_ticket(state: State, title: str, summary: str, category: str = "incide
 # ---------------------------------------------------------------------------
 # Nodes
 # ---------------------------------------------------------------------------
+def _guide_spec(proposal: dict) -> dict | None:
+    """How to guide the user after the plan ran: the plan's own guide, else one for whatever it opened."""
+    if not cfg("guide", "enabled", default=True):
+        return None
+    from agent import guided
+    return proposal.get("guide") or guided.auto_spec(proposal)
+
+
+def _guided_r3_ok(key: str) -> set:
+    """IT-only reasons a self-service guided task may still go ahead with (the user does it on the official page)."""
+    from agent.guided import GUIDED
+    return set(GUIDED.get(key, {}).get("r3_ok") or ())
+
+
 def route_node(state: State) -> dict:
     task_id = state["task_id"]
     request, secret_found = redact(state["request"])
@@ -126,7 +141,8 @@ def route_node(state: State) -> dict:
         #  - an approved-catalogue install (user approves first)
         #  - a password reset/unlock, which is answered by opening the official self-service page
         if quick and ((quick["task"] == "install_software" and reasons == {policy.R3_SOFTWARE})
-                      or (quick["task"] in ("password_reset", "clarify", "hello_sign_in") and reasons == {policy.R3_PASSWORD})):
+                      or (quick["task"] in ("password_reset", "clarify", "hello_sign_in") and reasons == {policy.R3_PASSWORD})
+                      or (quick["task"] == "guided" and reasons <= _guided_r3_ok(quick["key"]))):
             sensitive = None
     if sensitive:
         category, why = sensitive
@@ -245,6 +261,13 @@ def _diagnose(state: State, domain) -> dict:
     except ModelError as e:
         return {"plan": steps, "diagnostics": diagnostics, "tool_calls": runner.calls_made,
                 "outcome": "error", "error": str(e)}
+    from agent import guided
+    key = guided.pick(state["request"], questions=True) if agent == "howto" and proposal.get("fix") in (None, "computer_use_task") else None
+    if key and not policy.is_read_only():
+        # "How do I set up out of office?": the answer, then the offer to open the page and guide them through it
+        offer = COMPUTER_USE.plan_guided(key)
+        offer["diagnosis"] = proposal["diagnosis"]
+        proposal = {**proposal, **offer}
     audit.log_event(state["task_id"], "proposal", agent=agent, tool=proposal.get("fix"),
                     detail={k: proposal.get(k) for k in ("diagnosis", "summary", "reason")})
     out = {"plan": steps, "diagnostics": diagnostics, "proposal": proposal, "tool_calls": runner.calls_made}
@@ -320,6 +343,8 @@ def _diagnose_computer_use(state: State) -> dict:
                 choice = {**choice, "text": wrote["text"], "intro": wrote["intro"],
                           "filename": choice.get("filename") or wrote["title"]}
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_write_note(choice)}
+        if choice["task"] == "guided":
+            return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_guided(choice["key"])}
         if choice["task"] == "open_settings":
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_settings(choice["page"])}
         if choice["task"] == "open_folder":
@@ -503,6 +528,9 @@ def report_node(state: State) -> dict:
             failed = [r for r in state.get("fix_results", []) if r.get("ok") is False]
             if outcome in ("fixed", "done"):
                 parts.append(voice.done(proposal.get("summary", ""), state.get("verify_note", "")))
+                if _guide_spec(proposal):
+                    parts.append("I'll stay with you on this page and tell you each next step as you go. "
+                                 "Type \"stop\" any time.")
             else:
                 why = (failed[0].get("error") or failed[0].get("output")) if failed else state.get("verify_note")
                 parts.append(voice.failed(proposal.get("summary", ""), str(why or "")))
@@ -527,7 +555,10 @@ def report_node(state: State) -> dict:
         lines = basis.build({**state, "outcome": outcome})
     except Exception:                  # the explanation must never break an answer
         lines = []
-    return {"report": report, "outcome": outcome, "basis": lines, "choices": options, "chat_text": shown}
+    spec = _guide_spec(proposal) if outcome in ("fixed", "done") else None
+    guide = {**spec, "goal": state.get("original_request") or state.get("request", "")} if spec else None
+    return {"report": report, "outcome": outcome, "basis": lines, "choices": options, "chat_text": shown,
+            **({"guide": guide} if guide else {})}
 
 
 # ---------------------------------------------------------------------------

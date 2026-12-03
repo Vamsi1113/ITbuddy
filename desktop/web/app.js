@@ -151,6 +151,13 @@
   function pick(btn) {
     const c = btn._choice;
     if (!c || state.busy) return;
+    if (c.guide) {                                   // a guide button: Done, next / I'm stuck / Stop guiding
+      mark(btn, true); retireChoices();
+      addRow({ who: 'out', html: md(c.label) });
+      if (c.guide !== 'stop') typingOn('reading your screen');
+      call('guide', c.guide);
+      return;
+    }
     const group = btn.closest('.choices');
     if (c.fill) {                                    // the user finishes the sentence; a second click takes it back
       const on = !btn.classList.contains('picked');
@@ -274,6 +281,14 @@
       } else if (e.type === 'done') {
         typingOff(); liveBadge(false);
         deliver(e).then(() => { setBusy(false); state.steps = []; });
+      } else if (e.type === 'guide_status') {
+        typingOn(String(e.text || '').toLowerCase());
+      } else if (e.type === 'guide') {
+        typingOff(); retireChoices();
+        const pill = { active: ['warn', `Guiding · ${e.title} · step ${e.step}`], done: ['ok', `${e.title} · done`],
+                       blocked: ['bad', `${e.title} · needs IT`], stopped: ['bad', 'Guiding stopped'] }[e.status] || ['warn', 'Guiding'];
+        addRow({ who: 'in', html: `<span class="pill ${pill[0]}">${esc(pill[1])}</span>${md(e.say || '')}` });
+        if (e.choices && e.choices.length) addChoices(e.choices);
       } else if (e.type === 'error') {
         typingOff(); liveBadge(false); setBusy(false);
         addRow({ who: 'in', html: `<span class="pill bad">Something went wrong</span>${md(e.message || '')}` });
@@ -310,6 +325,7 @@
     state.ticks = row.querySelector('.ticks');
     state.steps = []; setBusy(true); typingOn();
     const r = await call('send', text, opts.followup || '');
+    if (r && r.guide) { typingOn('reading your screen'); setBusy(false); return; }     // a reply to the guide
     if (r && r.ok === false) { typingOff(); setBusy(false); addRow({ who: 'in', html: md('I am still working on your last request. One moment.') }); }
     else if (r === null) { typingOff(); setBusy(false); addRow({ who: 'in', html: md('I cannot reach my engine from this preview.') }); }
   }
@@ -399,6 +415,7 @@
     state.logo = info.logo || ''; if (info.side) { state.side = info.side; $('#app').dataset.side = info.side; }
     if (state.logo) { $('#logo').src = state.logo; }
     $('#opt-autopilot').checked = !!info.autopilot; $('#opt-readonly').checked = !!info.readOnly;
+    $('#btn-pin').classList.toggle('on', info.pinned !== false);          // the chat stays on top by default
     $('#status').title = info.model || '';
     greet();
   }

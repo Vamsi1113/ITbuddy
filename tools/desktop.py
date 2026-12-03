@@ -106,6 +106,25 @@ def _top_windows():
     return out
 
 
+def _visible_windows() -> list[tuple[int, str]]:
+    """(handle, title) of every visible top-level window, from Win32. Unlike UI Automation, this also lists windows
+    of apps running as administrator."""
+    import ctypes
+    import ctypes.wintypes as wt
+    user32, out = ctypes.windll.user32, []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buf, 256)
+            if buf.value:
+                out.append((int(hwnd), buf.value))
+        return True
+    user32.EnumWindows(each, 0)
+    return out
+
+
 def _child_windows(parent) -> list:
     """Direct child windows (dialogs such as "Save as"). Far faster than walking the whole control tree, which
     takes many seconds when the app holds a lot of content (Notepad with many open tabs)."""
@@ -160,6 +179,7 @@ def open_application(name: str) -> dict:
     if key not in apps:
         return {"ok": False, "error": f"'{name}' is not on the allowed app list", "allowed": sorted(apps)}
     before = {w.handle for w in _top_windows()}
+    before_all = {h for h, _ in _visible_windows()}
     launched = _launch(apps[key])
     if launched is not True:
         return {"ok": False, "error": launched}
@@ -171,10 +191,19 @@ def open_application(name: str) -> dict:
             win = new[0]
             _opened[key] = win.handle
             return {"ok": True, "app": key, "window": win.window_text()}
+        admin = [(h, t) for h, t in _visible_windows() if h not in before_all and key in t.lower()]
+        if admin:
+            _opened[key] = admin[0][0]
+            return {"ok": True, "app": key, "window": admin[0][1]}
     # Some apps reuse an existing window (for example a new tab). Report what is there.
     existing = [w.window_text() for w in _top_windows() if key in w.window_text().lower()]
     if existing:
         return {"ok": True, "app": key, "window": existing[0], "note": "reused an existing window"}
+    # Apps that run as administrator (Task Manager) are hidden from UI Automation; the plain window list still has them.
+    for handle, title in _visible_windows():
+        if key in title.lower():
+            _opened[key] = handle
+            return {"ok": True, "app": key, "window": title}
     return {"ok": False, "error": f"{key} was started but no window appeared within 10 seconds"}
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import mimetypes
 import os
 import socket
@@ -29,6 +30,13 @@ def data_uri(path: str | Path) -> str:
     p = Path(path)
     mime = mimetypes.guess_type(p.name)[0] or "image/png"
     return f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode()
+
+
+# Typed while Tobi is guiding: answers to the guide, not new requests
+_GUIDE_WORDS = re.compile(r"^\s*(next|done|did it|ok|okay|finished|ready|stuck|i'?m stuck|i\u2019m stuck|help|stop|stop guiding|"
+                          r"cancel)\s*[.!]*\s*$", re.IGNORECASE)
+_GUIDE_COMMAND = {"stuck": "stuck", "i'm stuck": "stuck", "im stuck": "stuck", "help": "stuck", "stop": "stop",
+                  "stop guiding": "stop", "cancel": "stop"}
 
 
 class Api:
@@ -54,6 +62,8 @@ class Api:
         self._visible = False
         self._unread = False
         self._fix_east = True              # the widget sits at the right edge, so the live panel grows to the left
+        self._guide = None                 # the running guide session (agent/guide.py), if any
+        self._pinned = True                # the chat stays on top of other windows (the pin button turns it off)
 
     # ------------------------------------------------------------------ plumbing
     def attach(self, window, base_width: int, fix_east: bool = True) -> None:
@@ -94,7 +104,7 @@ class Api:
             "name": "Tobi",
             "model": describe_model(),
             "logo": data_uri(ASSETS / "logo.png") if (ASSETS / "logo.png").exists() else "",
-            "autopilot": self._autopilot, "live": True, "readOnly": policy.is_read_only(),
+            "autopilot": self._autopilot, "live": True, "readOnly": policy.is_read_only(), "pinned": self._pinned,
             "side": "left" if self._fix_east else "right",
             "connectorsReady": sum(1 for c in CONNECTORS.values() if c.status() == "ready"),
             "connectorsTotal": len(CONNECTORS),
@@ -107,6 +117,14 @@ class Api:
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "empty"}
+        g = self._guide
+        if g is not None and g.active:
+            said = _GUIDE_WORDS.match(text)
+            if said:                                     # "next", "I'm stuck", "stop" while guiding: a guide command
+                self._memory.add("user", text)
+                g.command(_GUIDE_COMMAND.get(said.group(1).lower().replace("\u2019", "'"), "next"))
+                return {"ok": True, "guide": True}
+            g.quiet_stop()                               # a new request: stop guiding and answer it
         with self._lock:
             if self._busy:
                 return {"ok": False, "error": "busy"}
@@ -121,8 +139,38 @@ class Api:
         self._spawn(lambda cb: runner.start(self._get_graph(), text, cb, mode=mode, history=history, followup=clicked))
         return {"ok": True}
 
+    def guide(self, what: str) -> dict:
+        """A guide button: "next", "stuck" or "stop"."""
+        g = self._guide
+        if g is None or not g.active or what not in ("next", "stuck", "stop"):
+            return {"ok": False, "error": "not guiding"}
+        self._memory.add("user", {"next": "Done, next.", "stuck": "I'm stuck.", "stop": "Stop guiding."}[what])
+        g.command(what)
+        return {"ok": True}
+
+    def _start_guide(self, task_id: str, spec: dict) -> None:
+        from agent.guide import GuideSession
+        if self._guide is not None and self._guide.active:
+            self._guide.quiet_stop()
+
+        def push(event: dict) -> None:
+            if event.get("type") == "guide":
+                self._memory.add("assistant", event.get("say", ""))
+                self._note_unread()
+            self._push(**event)
+
+        def ended(session) -> None:
+            if self._guide is session:
+                self._guide = None
+
+        self._guide = GuideSession(task_id, spec.get("goal", ""), spec.get("flow", ""), spec.get("window", ""), push, ended,
+                                   sop=spec.get("sop", ""), title=spec.get("title", ""), hosts=spec.get("hosts"))
+        self._guide.start()
+
     def new_chat(self) -> bool:
         """Forget the earlier messages (the "New chat" option)."""
+        if self._guide is not None:
+            self._guide.quiet_stop()
         self._memory.clear()
         return True
 
@@ -161,6 +209,8 @@ class Api:
                                choices=state.get("choices") or [], comparison=state.get("comparison") or [],
                                basis=state.get("basis") or [])
                     self._note_unread()
+                    if state.get("guide"):                # a page was opened: stay with the user through it
+                        self._start_guide(result["task_id"], state["guide"])
             except Exception as e:           # never leave the page waiting
                 self._push(type="error", message=f"{type(e).__name__}: {str(e)[:300]}")
             finally:
@@ -332,6 +382,7 @@ class Api:
         return True
 
     def pin(self, on: bool) -> bool:
+        self._pinned = bool(on)
         if self._window is not None:
             self._window.on_top = bool(on)
         return bool(on)

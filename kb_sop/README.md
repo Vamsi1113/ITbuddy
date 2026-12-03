@@ -4,7 +4,7 @@ Tobi answers "what is the rule?" questions and (from Phase 2) checks actions aga
 Only the SOPs that apply to the user's ODC and security groups are used, and every answer cites the SOP id, version
 and section.
 
-The three SOPs here are **samples** for the demo ODCs `HYD-ODC-2` and `PUNE-ODC-1` (see `organisation.odcs` in
+The `SOP-IT-GDE-*` SOPs are the self-service tasks Tobi guides step by step (agent/guided.py). The other SOPs here are **samples** for the demo ODCs `HYD-ODC-2` and `PUNE-ODC-1` (see `organisation.odcs` in
 `config.yaml`). Replace them with your organisation's real SOPs.
 
 ## Adding an SOP

@@ -206,7 +206,8 @@ def main() -> int:
     api = Api()
     window = webview.create_window(
         CHAT_TITLE, url=str(WEB), js_api=api, width=w, height=h, x=x, y=y, frameless=True, easy_drag=False,
-        resizable=False, background_color="#E8F3EE", text_select=True, shadow=False, hidden=True)
+        resizable=False, background_color="#E8F3EE", text_select=True, shadow=False, hidden=True,
+        on_top=True)                               # stays in front of other windows; clicking the avatar hides / shows it
     px, py, pw, ph = pet_geometry()
     pet = webview.create_window(
         PET_TITLE, url=str(PET_WEB), js_api=api, width=pw, height=ph, x=px, y=py, frameless=True, easy_drag=False,
