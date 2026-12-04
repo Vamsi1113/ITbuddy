@@ -51,6 +51,60 @@ def is_window(handle: int) -> bool:
     return bool(handle) and bool(ctypes.windll.user32.IsWindow(handle)) and bool(ctypes.windll.user32.IsWindowVisible(handle))
 
 
+def window_pid(handle: int) -> int:
+    import ctypes.wintypes as wt
+    pid = wt.DWORD(0)
+    ctypes.windll.user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def is_dialog(handle: int) -> bool:
+    """A standard Windows dialog or message box (class #32770): errors, warnings and questions pop up as these."""
+    buf = ctypes.create_unicode_buffer(64)
+    ctypes.windll.user32.GetClassNameW(handle, buf, 64)
+    return buf.value == "#32770"
+
+
+def _big_enough(handle: int) -> bool:
+    import ctypes.wintypes as wt
+    if ctypes.windll.user32.IsIconic(handle):
+        return False
+    rect = wt.RECT()
+    ctypes.windll.user32.GetWindowRect(handle, ctypes.byref(rect))
+    return rect.right - rect.left >= 200 and rect.bottom - rect.top >= 120
+
+
+_NOT_A_PAGE = re.compile(r"^(program manager|taskbar|start|search|notification center|action center)$", re.IGNORECASE)
+
+
+def snapshot() -> dict:
+    """The windows on screen right now, taken just before Tobi opens something, so the window that opens can be found
+    afterwards whatever it is called."""
+    from tools.desktop import _visible_windows
+    try:
+        return {"fg": foreground_handle(), "all": [h for h, _ in _visible_windows()]}
+    except Exception:
+        return {"fg": 0, "all": []}
+
+
+def opened_since(before: dict, own_title: str = "Tobi") -> list[tuple[int, str]]:
+    """(handle, title) of windows that came up since the snapshot: the window now in front first (if it changed),
+    then windows that did not exist before. Tobi's own windows and the taskbar are never counted."""
+    from tools.desktop import _visible_windows
+    known, out = set(before.get("all") or []), []
+
+    def fits(h: int, t: str) -> bool:
+        return bool(h and t) and not t.startswith(own_title) and not _NOT_A_PAGE.match(t.strip()) and _big_enough(h)
+    fg = foreground_handle()
+    title = window_title(fg) if fg else ""
+    if fg and fg != before.get("fg") and fits(fg, title):
+        out.append((fg, title))
+    for h, t in _visible_windows():
+        if h not in known and h != fg and fits(h, t):
+            out.append((h, t))
+    return out
+
+
 def _wrapper(handle: int):
     from pywinauto import Desktop
     return Desktop(backend="uia").window(handle=handle).wrapper_object()

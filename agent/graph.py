@@ -44,6 +44,7 @@ class State(TypedDict, total=False):
     followup: str          # a clicked option: "exact" (use as is) | "choice" (an answer to Tobi's question)
     choices: list          # the clickable options under the reply (see agent/choices.py)
     chat_text: str         # the reply as shown next to those options (without a list the buttons repeat)
+    window_before: dict    # the windows on screen just before the plan opened something
     guide: dict            # after a page was opened: {"flow", "window", "goal"} so the app can guide the user through it
     report: str
     error: str
@@ -107,6 +108,9 @@ def _guide_spec(proposal: dict) -> dict | None:
         return None
     from agent import guided
     return proposal.get("guide") or guided.auto_spec(proposal)
+
+
+_OPENERS = {"open_settings_page", "open_website", "open_application", "open_folder", "start_password_reset"}
 
 
 def _guided_r3_ok(key: str) -> set:
@@ -439,6 +443,10 @@ def execute_node(state: State) -> dict:
         return {"ticket": ticket, "outcome": "escalated"}
     runner = _runner(state)
     results = []
+    before = None
+    if any(s.get("tool") in _OPENERS for s in state["proposal"]["steps"]):
+        from tools import screen
+        before = screen.snapshot()         # so the guide finds the window that opens, whatever it is called
     for step in state["proposal"]["steps"]:
         try:
             if step.get("domain"):      # a step may use a tool from another domain (for example the directory connector)
@@ -449,7 +457,7 @@ def execute_node(state: State) -> dict:
         results.append(result)
         if result.get("ok") is False:
             break  # stop the plan at the first failed step
-    return {"fix_results": results, "tool_calls": runner.calls_made}
+    return {"fix_results": results, "tool_calls": runner.calls_made, **({"window_before": before} if before else {})}
 
 
 def verify_node(state: State) -> dict:
@@ -556,7 +564,8 @@ def report_node(state: State) -> dict:
     except Exception:                  # the explanation must never break an answer
         lines = []
     spec = _guide_spec(proposal) if outcome in ("fixed", "done") else None
-    guide = {**spec, "goal": state.get("original_request") or state.get("request", "")} if spec else None
+    guide = {**spec, "goal": state.get("original_request") or state.get("request", ""),
+             "before": state.get("window_before")} if spec else None
     return {"report": report, "outcome": outcome, "basis": lines, "choices": options, "chat_text": shown,
             **({"guide": guide} if guide else {})}
 

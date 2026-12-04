@@ -27,6 +27,7 @@ from safety import policy
 from safety.policy import PolicyError, ToolRunner
 from tools import browser as browser_tools
 from agent import choices
+from agent.guided import settings_window as _settings_window
 from tools import tickets
 from tools import printing
 from tools.desktop import clean_url
@@ -398,7 +399,8 @@ def next_step_offer(raw, diagnosis: str = "") -> dict:
         ask = f"Want me to open {what} for you?"
     return {"fix": "computer_use_task", "risk": policy.R1, "summary": summary, "offer": True, "ask": ask,
             "what_changes": "Nothing on your computer is changed.", "steps": [step], "expected_file": None,
-            "verify": "steps_ok", **({"guide": {"flow": "settings", "window": r"^settings$"}} if step["tool"] == "open_settings_page" else {})}
+            "verify": "steps_ok", **({"guide": {"flow": "settings", "window": _settings_window(step["args"].get("page"))}}
+                                     if step["tool"] == "open_settings_page" else {})}
 
 
 def answer(domain: Domain, request: str, diagnostics: dict) -> dict:
@@ -1281,8 +1283,15 @@ class ComputerUse:
     _SETTINGS_NAMES = {"wi fi": "wifi", "printer": "printers", "update": "windows_update", "app": "apps",
                        "sign in": "sign_in_options", "disk": "disks_and_volumes", "disks": "disks_and_volumes"}
 
+    # Windows Security is an app of its own: people name it without the word "settings"
+    _SECURITY_APP = re.compile(r"^\s*" + _PREFIX + r"(?:open|show(?:\s+me)?|go\s+to|launch|start)\s+(?:my\s+|the\s+)?"
+                               r"(?:windows\s+security|windows\s+defender|microsoft\s+defender|defender|security\s+cent(?:er|re))"
+                               r"(?:\s+(?:app|page|settings|dashboard))?[\s.!?]*$", re.IGNORECASE)
+
     def _settings_pick(self, text: str) -> dict | None:
         from tools.settings import PAGES
+        if self._SECURITY_APP.match(text):
+            return {"task": "open_settings", "page": "windows_security", "reason": ""}
         m = self._SETTINGS.match(text)
         if not m:
             return None
@@ -1321,7 +1330,7 @@ class ComputerUse:
             "what_changes": "The Windows Settings app opens on that page. Nothing is changed.",
             "steps": [{"tool": "open_settings_page", "args": {"page": page}, "domain": "settings",
                        "label": f"Open the {label}"}],
-            "expected_file": None, "verify": "steps_ok", "guide": {"flow": "settings", "window": r"^settings$"},
+            "expected_file": None, "verify": "steps_ok", "guide": {"flow": "settings", "window": _settings_window(page)},
         }
 
     def quick_pick(self, request: str) -> dict | None:
@@ -1361,7 +1370,7 @@ class ComputerUse:
         # "find chrome on my laptop and open it": it is installed here, so open the app (never search the web for it)
         if self._LOCAL.search(low) and re.search(r"(?<!\w)(open|launch|start|run)(?!\w)", low):
             apps = cfg("desktop", "allowed_apps", default={}) or {}
-            local_app = next((n for n in sorted(apps, key=len, reverse=True) if self._whole_word(n, text)), None)
+            local_app = next((n for n in sorted(apps, key=len, reverse=True) if self._whole_word(n, self.app_alias(text))), None)
             if local_app:
                 return {"task": "open_app", "app": local_app, "reason": ""}
         seen = self._see_app(text)                   # "can I see my task manager", "show me the calculator"
@@ -1377,6 +1386,7 @@ class ComputerUse:
         rest = m.group(2).strip() if m else text.strip()
         rest = re.sub(r"(?i)google chrome", "chrome", rest)
         rest = re.sub(r"(?i)microsoft edge", "edge", rest)
+        rest = self.app_alias(rest)                  # "msword", "MS Word", "Microsoft Word" -> word
         browsers = cfg("desktop", "browsers", default={}) or {}
         browser = next((b for b in browsers if self._whole_word(b, rest)), "default")
         # a web address, or a friendly site name
@@ -1426,9 +1436,25 @@ class ComputerUse:
             return {"task": "find_site", "query": term, "browser": browser, "reason": ""}
         return None
 
+    # Other names people use for the apps on the allow-list
+    _APP_ALIASES = {"winword": "word", "ppt": "powerpoint", "power point": "powerpoint", "calc": "calculator",
+                    "file explorer": "explorer", "windows explorer": "explorer", "taskmgr": "task manager",
+                    "snip": "snipping tool", "screenshot tool": "snipping tool", "vs-code": "vscode"}
+    _MS_PREFIX = re.compile(r"(?i)(?<![\w-])(?:ms|microsoft|msft|office)[\s-]*(word|excel|powerpoint|outlook|teams|onenote|"
+                            r"paint|edge|calculator|camera)(?!\w)")
+
+    @classmethod
+    def app_alias(cls, text: str) -> str:
+        """The allow-list name for another way of saying an app: "msword", "MS Word", "Microsoft Word" -> "word"."""
+        text = cls._MS_PREFIX.sub(lambda m: m.group(1).lower(), text)
+        for alias in sorted(cls._APP_ALIASES, key=len, reverse=True):
+            text = re.sub(r"(?i)(?<![\w-])" + re.escape(alias) + r"(?![\w-])", cls._APP_ALIASES[alias], text)
+        return text
+
     def _see_app(self, text: str) -> dict | None:
         """"see / show / view / bring up (my|the) <allowed app>": open that app. Only for apps on the allow-list."""
         apps = cfg("desktop", "allowed_apps", default={}) or {}
+        text = self.app_alias(text)
         for name in sorted(apps, key=len, reverse=True):
             if re.search(r"(?<!\w)(see|show|view|bring\s+up|display|pull\s+up)\s+(?:me\s+)?(?:my\s+|the\s+)?"
                          + re.escape(name) + r"(?!\w)", text, re.IGNORECASE):
@@ -1471,14 +1497,22 @@ class ComputerUse:
 
     @staticmethod
     def pick_site(results: list, term: str) -> dict | None:
-        """The result whose address contains the name (heygen -> heygen.com), else the first result."""
+        """The result whose address contains the name (heygen -> heygen.com), else one whose title or address has every
+        word of it. None when no result is about the name (then a search page is opened, never a random site)."""
         from urllib.parse import urlparse
         compact = re.sub(r"[^a-z0-9]", "", term.lower())
+        words = [w for w in re.findall(r"[a-z0-9]+", term.lower()) if len(w) >= 3] or ([compact] if compact else [])
+
+        def squash(s: str) -> str:
+            return re.sub(r"[^a-z0-9]", "", (s or "").lower())
         for r in results:
-            host = re.sub(r"[^a-z0-9]", "", (urlparse(r["url"]).hostname or "").lower())
-            if compact and compact in host:
+            if compact and compact in squash(urlparse(r["url"]).hostname):
                 return r
-        return results[0] if results else None
+        for r in results:
+            seen = squash(urlparse(r["url"]).hostname) + " " + squash(r.get("title"))
+            if words and all(w in seen for w in words):
+                return r
+        return None
 
     def plan_find_site(self, choice: dict, results: list, error: str = "") -> dict:
         """After the web search: propose opening the best match. Falls back to a search page if nothing was found."""
@@ -1487,7 +1521,8 @@ class ComputerUse:
         if best is None:
             plan = self.plan_search_web({"query": term, "browser": browser})
             plan["diagnosis"] = (f"I could not find a clear website for \"{term}\" "
-                                 f"({error or 'no search results'}), so I can open a web search for it instead.")
+                                 f"({error or ('none of the results were about it' if results else 'no search results')}), "
+                                 "so I can open a web search for it instead.")
             return plan
         url = clean_url(best["url"])
         host = url.split("//", 1)[-1].split("/", 1)[0]

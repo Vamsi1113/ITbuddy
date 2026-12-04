@@ -36,8 +36,10 @@ guide:
   read_seconds: 4             # time budget for reading one window
   timeout_minutes: 10         # stop guiding after this long
   max_steps: 25
-  step_seconds: 15          # longest wait for the model on one step, then "still reading this page"
-  picture_step_seconds: 30  # the same when the step is read from a picture of the window
+  step_seconds: 40          # longest wait for the model on one step (the chat shows "Reading your screen"), then "still reading this page"
+  picture_step_seconds: 50  # the same when the step is read from a picture of the window
+  idle_seconds: 45          # the user has not moved this long after a step: Tobi checks in once ("Did you get to ...?")
+  answer_minutes: 5         # after Tobi asks something, what the user types this long after goes to the guide
   min_seconds_between_steps: 6   # do not post a new step more often than this while the screen keeps changing
   thin_page_items: 6        # fewer readable items than this: wait for the page, then look at a picture of the window
   screenshot_fallback: true # the picture is of that window only, password boxes blacked out, sent to the model above

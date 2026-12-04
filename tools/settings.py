@@ -69,6 +69,14 @@ def _firewall():
 
 def _defender():
     d = powershell.run_powershell_json("defender_realtime") or {}
+    if d.get("AntivirusEnabled") is None or not d.get("AntivirusEnabled"):
+        try:
+            from tools.security import security_products
+            active = [p for p in security_products() if p["on"]]
+        except Exception:
+            active = []
+        if active:
+            return f"{active[0]['name']} is on (Microsoft Defender steps back while it is in charge)"
     if d.get("AntivirusEnabled") is None:
         return "unknown: Microsoft Defender did not report its state (another antivirus may manage this PC)"
     return f"Real-time protection: {_on_off(d.get('RealTimeProtectionEnabled'))}, antivirus: {_on_off(d.get('AntivirusEnabled'))}"

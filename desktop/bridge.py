@@ -37,6 +37,12 @@ _GUIDE_WORDS = re.compile(r"^\s*(next|done|did it|ok|okay|finished|ready|stuck|i
                           r"cancel)\s*[.!]*\s*$", re.IGNORECASE)
 _GUIDE_COMMAND = {"stuck": "stuck", "i'm stuck": "stuck", "im stuck": "stuck", "help": "stuck", "stop": "stop",
                   "stop guiding": "stop", "cancel": "stop"}
+# Typed while guiding, about what is on the screen: an answer for the guide, even when Tobi did not just ask
+_ABOUT_SCREEN = re.compile(r"(?<!\w)(i (?:can'?t|cannot|don'?t) (?:see|find)|not there|isn'?t there|no such|where is|"
+                           r"where'?s|which one|what now|now what|what next|it says|says|error|greyed|grayed|"
+                           r"nothing (?:happens|happened|happening)|doesn'?t (?:work|open|show)|didn'?t (?:work|open)|not working|won'?t|stuck|"
+                           r"i (?:did|clicked|pressed|tried|chose|selected)|done that|did that|what (?:do|should) i|"
+                           r"how do i|it'?s asking|asks? (?:me )?for|popped up|pop-?up|message)(?!\w)", re.IGNORECASE)
 
 
 class Api:
@@ -124,7 +130,16 @@ class Api:
                 self._memory.add("user", text)
                 g.command(_GUIDE_COMMAND.get(said.group(1).lower().replace("\u2019", "'"), "next"))
                 return {"ok": True, "guide": True}
+            if g.listening or _ABOUT_SCREEN.search(text.replace("\u2019", "'")):
+                # an answer about the page ("I don't see that button", "it says access denied"): the guide replies,
+                # and hands it back here if it turns out to be a new request
+                self._memory.add("user", text)
+                g.tell(text)
+                return {"ok": True, "guide": True}
             g.quiet_stop()                               # a new request: stop guiding and answer it
+        return self._request(text, followup)
+
+    def _request(self, text: str, followup: str = "") -> dict:
         with self._lock:
             if self._busy:
                 return {"ok": False, "error": "busy"}
@@ -134,7 +149,8 @@ class Api:
         self._pet_state()
         mode = "autopilot" if self._autopilot else None
         history = self._memory.turns()
-        self._memory.add("user", text)
+        if followup != "handed back":                    # the guide already noted what the user wrote
+            self._memory.add("user", text)
         clicked = followup if followup in ("exact", "choice") else None
         self._spawn(lambda cb: runner.start(self._get_graph(), text, cb, mode=mode, history=history, followup=clicked))
         return {"ok": True}
@@ -164,7 +180,8 @@ class Api:
                 self._guide = None
 
         self._guide = GuideSession(task_id, spec.get("goal", ""), spec.get("flow", ""), spec.get("window", ""), push, ended,
-                                   sop=spec.get("sop", ""), title=spec.get("title", ""), hosts=spec.get("hosts"))
+                                   sop=spec.get("sop", ""), title=spec.get("title", ""), hosts=spec.get("hosts"), before=spec.get("before"),
+                                   on_request=lambda text: self._request(text, "handed back"))
         self._guide.start()
 
     def new_chat(self) -> bool:

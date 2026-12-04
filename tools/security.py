@@ -21,6 +21,11 @@ powershell.SCRIPTS.update({
         "@{n='definitions_updated';e={ if($_.AntivirusSignatureLastUpdated){ $_.AntivirusSignatureLastUpdated.ToString('yyyy-MM-dd') } }} | "
         "ConvertTo-Json -Compress"
     ),
+    # what Windows Security itself lists (Defender, CrowdStrike, Sophos...): readable without admin rights
+    "security_center": (
+        "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | "
+        "Select-Object displayName,productState | ConvertTo-Json -Compress"
+    ),
     "threats": (
         "Get-MpThreatDetection -ErrorAction SilentlyContinue | Sort-Object InitialDetectionTime -Descending | "
         "Select-Object -First 5 @{n='time';e={$_.InitialDetectionTime.ToString('yyyy-MM-dd HH:mm')}},"
@@ -34,16 +39,52 @@ _BRANDS = ("microsoft", "office365", "outlook", "google", "apple", "paypal", "am
            "linkedin", "dropbox", "docusign", "okta", "adobe")
 
 
-@tool("security", R0, "Antivirus state: is Microsoft Defender on, how old are the virus definitions, last scan.")
+def _product(row: dict) -> dict:
+    """One antivirus product as Windows Security lists it. productState packs the state: the middle byte says whether
+    it is on (0x10 / 0x11), the low byte whether its virus definitions are up to date (0x00) or out of date (0x10)."""
+    try:
+        state = int(row.get("productState") or 0)
+    except (TypeError, ValueError):
+        state = 0
+    return {"name": str(row.get("displayName") or "unknown"), "on": ((state >> 8) & 0xFF) in (0x10, 0x11),
+            "definitions_up_to_date": (state & 0xFF) == 0x00}
+
+
+def security_products() -> list[dict]:
+    """Every antivirus product registered with Windows Security, the active one first."""
+    rows = powershell.run_powershell_list("security_center")
+    products = [_product(r) for r in rows if isinstance(r, dict)]
+    return sorted(products, key=lambda p: not p["on"])
+
+
+@tool("security", R0, "Antivirus state: which antivirus protects this computer (Microsoft Defender, CrowdStrike or any "
+                      "other), is it on, are its virus definitions up to date, last Defender scan.")
 def get_antivirus_status() -> dict:
+    try:
+        products = security_products()
+    except Exception:
+        products = []
+    active = [p for p in products if p["on"]]
     d = powershell.run_powershell_json("defender_status") or {}
     age = d.get("AntivirusSignatureAge")
-    if d.get("AntivirusEnabled") is None:
-        return {"ok": True, "status": "unknown", "note": "Microsoft Defender did not report its state. Another "
-                "antivirus product may manage this computer, or the information needs admin rights."}
-    return {"ok": True, "antivirus_on": d.get("AntivirusEnabled"), "real_time_protection_on": d.get("RealTimeProtectionEnabled"),
+    if d.get("AntivirusEnabled") is None or (active and not d.get("AntivirusEnabled")):
+        # Defender is silent or switched off because another antivirus is in charge: report that product
+        if active:
+            main = active[0]
+            return {"ok": True, "antivirus": main["name"], "antivirus_on": True,
+                    "definitions_up_to_date": main["definitions_up_to_date"], "installed_products": products,
+                    "note": f"{main['name']} protects this computer. Microsoft Defender steps back when another "
+                            "antivirus is in charge, which is normal.",
+                    "healthy": main["definitions_up_to_date"]}
+        if products:
+            return {"ok": True, "antivirus_on": False, "installed_products": products, "healthy": False,
+                    "note": "An antivirus is installed but Windows Security reports it as off."}
+        return {"ok": True, "status": "unknown", "note": "Windows Security did not report any antivirus product, and "
+                "Microsoft Defender did not report its state. This may need admin rights to check."}
+    return {"ok": True, "antivirus": "Microsoft Defender", "antivirus_on": d.get("AntivirusEnabled"),
+            "real_time_protection_on": d.get("RealTimeProtectionEnabled"),
             "definitions_age_days": age, "definitions_updated": d.get("definitions_updated"),
-            "last_quick_scan": d.get("last_quick_scan") or "never",
+            "last_quick_scan": d.get("last_quick_scan") or "never", "installed_products": products,
             "healthy": bool(d.get("AntivirusEnabled") and d.get("RealTimeProtectionEnabled") and (age is None or age <= 7))}
 
 

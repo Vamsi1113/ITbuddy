@@ -95,6 +95,9 @@ def _session(monkeypatch, screens, flow="password_reset"):
         return last["s"]
     monkeypatch.setattr(guide.screen, "read_window", read)
     monkeypatch.setattr(guide, "find_opened_window", lambda hint, **k: 42)
+    monkeypatch.setattr(guide.screen, "window_title", lambda handle: last["s"].get("title", ""))
+    monkeypatch.setattr(guide.screen, "foreground_handle", lambda: 42)        # no dialog pops up unless a test says so
+    monkeypatch.setattr(guide.screen, "snapshot", lambda: {"fg": 42, "all": [42]})
     monkeypatch.setattr(guide, "time", types.SimpleNamespace(sleep=lambda s: None, monotonic=time.monotonic))
     monkeypatch.setattr("agent.guided.guide_context", lambda spec: ("", ""))       # no real knowledge-base or web lookups
     monkeypatch.setattr(guide.audit, "log_event", lambda *a, **k: None)
@@ -164,6 +167,8 @@ def test_opening_a_page_hands_over_to_the_guide(monkeypatch):
     graph = graph_module.build_graph(MemorySaver())
     first = runner.start(graph, "Change my Windows Hello PIN")
     state = runner.resume(graph, first["task_id"], True)["state"]
+    before = state["guide"].pop("before")             # the windows on screen before the page opened
+    assert isinstance(before, dict) and "fg" in before and isinstance(before["all"], list)
     assert state["guide"] == {"flow": "settings", "window": r"^settings$", "goal": "Change my Windows Hello PIN"}
     assert "tell you each next step" in state["report"] and 'Type "stop" any time' in state["report"]
 
@@ -314,7 +319,7 @@ def test_leaving_the_site_pauses_the_guide(monkeypatch):
     mail["url"] = "https://mail.google.com/"
     s, events = _session(monkeypatch, [yt, yt, yt] + [mail] * 400, flow="auto")
     s.hint, s.hosts, s.title = guided._BROWSER_TITLE, ["youtube.com"], "YouTube"
-    monkeypatch.setattr(guide, "model_step", lambda goal, p, said, stuck=False, context=("", ""): (
+    monkeypatch.setattr(guide, "model_step", lambda goal, p, said, **k: (
         pytest.fail("another site must not go to the model") if "Inbox" in p["title"] else {"say": "Search for a video.", "done": False, "blocked": False, "target": None}))
     s.start()
     _pause(0.6)
@@ -333,7 +338,7 @@ def test_a_page_with_almost_no_text_is_given_time_then_looked_at(monkeypatch):
     monkeypatch.setattr(guide, "time", types.SimpleNamespace(sleep=lambda s: None, monotonic=lambda: next(monotonic)))
     monkeypatch.setattr(guide.screen, "window_picture", lambda handle, items: "picture")
     monkeypatch.setattr(guide, "model_step", lambda *a, **k: pytest.fail("too little text for the text model"))
-    monkeypatch.setattr(guide, "vision_step", lambda goal, image, said, context=("", ""): {
+    monkeypatch.setattr(guide, "vision_step", lambda goal, image, said, **k: {
         "say": "Click **Add device** to add a printer.", "done": True, "blocked": False, "target": None})
     s.start()
     _pause(2.5)                                    # it waits about a second for the page to load
@@ -346,3 +351,248 @@ def test_a_page_with_almost_no_text_is_given_time_then_looked_at(monkeypatch):
 def test_a_ticking_clock_is_not_a_new_screen():
     a, b = page("text: Video 1:02 / 4:00", title="YouTube"), page("text: Video 1:03 / 4:00", title="YouTube")
     assert screen.fingerprint(a) == screen.fingerprint(b)
+
+
+# --- any window Tobi opens is found and explained, whatever it is called ---
+def test_the_window_that_opened_is_found_even_with_the_wrong_name(monkeypatch):
+    # Windows Security is its own app, not "Settings": the window that came up is followed anyway
+    monkeypatch.setattr(screen, "opened_since", lambda before, own: [(77, "Windows Security")])
+    monkeypatch.setattr(screen, "foreground_handle", lambda: 0)
+    from tools import desktop
+    monkeypatch.setattr(desktop, "_top_windows", lambda: [])          # a real Settings window on this PC must not count
+    monkeypatch.setattr(desktop, "_visible_windows", lambda: [])
+    monkeypatch.setattr(guide, "time", types.SimpleNamespace(sleep=lambda s: None, monotonic=itertools.count(0, 1).__next__))
+    assert guide.find_opened_window(r"^settings$", wait=8, before={"fg": 1, "all": [1]}) == 77
+
+
+def test_a_matching_window_wins_over_another_new_one(monkeypatch):
+    monkeypatch.setattr(screen, "opened_since", lambda before, own: [(5, "Downloads"), (9, "Settings")])
+    assert guide.find_opened_window(r"^settings$", before={"fg": 1, "all": []}) == 9
+
+
+def test_windows_security_opens_by_name():
+    for text in ("open windows security", "please open the windows defender app", "show me security center"):
+        assert COMPUTER_USE._settings_pick(text) == {"task": "open_settings", "page": "windows_security", "reason": ""}
+    assert COMPUTER_USE.plan_open_settings("windows_security")["guide"]["window"] == "windows security"
+
+
+def test_an_opened_settings_page_keeps_watching_after_done(monkeypatch):
+    home = page("text: Security at a glance", "list item: Virus & threat protection", title="Windows Security")
+    s, events = _session(monkeypatch, [home] * 400, flow="settings")
+    monkeypatch.setattr(guide, "model_step", lambda *a, **k: {"say": "This is Windows Security.", "done": True,
+                                                              "blocked": False, "target": None})
+    s.start()
+    _pause(0.4)
+    assert s.active                                        # no fixed end: still watching
+    s.command("stop")
+    _wait(s)
+    assert [e["status"] for e in events if e["type"] == "guide"][0] == "active"
+
+
+def test_the_model_is_told_what_is_new_on_screen(monkeypatch):
+    seen = {}
+
+    def fake(system, user, validate, model=None):
+        seen["user"] = user
+        return validate({"say": "Here you can: - **Quick scan** runs a scan. - **Protection updates** checks updates.",
+                         "target": 0, "done": False})
+    monkeypatch.setattr("agent.llm.ask_json", fake)
+    home = page("list item: Virus & threat protection", "list item: Firewall", title="Windows Security")
+    virus = page("list item: Virus & threat protection", "list item: Firewall", "heading: Current threats",
+                 "button: Quick scan", title="Windows Security")
+    s = guide.GuideSession("t", "open windows security", "settings", "", lambda e: None)
+    s._decide(home)
+    assert "NEW ON SCREEN" not in seen["user"] and "FIRST LOOK" in seen["user"]
+    step = s._decide(virus)
+    new_part = seen["user"].split("NEW ON SCREEN", 1)[1].split("SCREEN NOW", 1)[0]
+    assert "Quick scan" in new_part and "Firewall" not in new_part
+    assert step["say"] == "Here you can:\n- **Quick scan** runs a scan.\n- **Protection updates** checks updates."
+
+
+def test_another_antivirus_is_reported_when_defender_steps_back(monkeypatch):
+    from tools import powershell, security
+    answers = {"security_center": [{"displayName": "CrowdStrike Falcon Sensor", "productState": 266240}],
+               "defender_status": None}
+    monkeypatch.setattr(powershell, "run_powershell_json", lambda key, *a, **k: answers.get(key))
+    out = security.get_antivirus_status()
+    assert out["antivirus"] == "CrowdStrike Falcon Sensor" and out["antivirus_on"] and out["definitions_up_to_date"]
+    answers["security_center"] = [{"displayName": "Old AV", "productState": 262160}]       # off, definitions out of date
+    out = security.get_antivirus_status()
+    assert out["antivirus_on"] is False and not out["healthy"]
+
+
+# --- a guide that reads the room: silence when nothing changed, a check-in when idle, errors at once ---------------
+HOME = page("text: Printers & scanners", "button: Add device", "list item: Microsoft Print to PDF", title="Settings")
+
+
+def _fast(monkeypatch, **extra):
+    fast = {"poll_seconds": 0.01, "min_seconds_between_steps": 0, "thin_page_items": 0, **extra}
+    monkeypatch.setattr(guide, "cfg", lambda *a, default=None: fast.get(a[-1], default))
+
+
+def test_nothing_new_on_the_same_page_means_silence(monkeypatch):
+    answers = iter([{"say": "This is Printers & scanners. Try **Add device**.", "target": 0},
+                    {"say": "", "same": True}])
+    monkeypatch.setattr("agent.llm.ask_json", lambda system, user, validate, model=None: validate(next(answers)))
+    s = guide.GuideSession("t", "my printer is not printing", "settings", "", lambda e: None)
+    assert "Add device" in s._decide(HOME)["say"]
+    gone = page("text: Printers & scanners", "button: Add device", title="Settings")
+    assert s._decide(gone) == {"quiet": True}             # only something went away: no model call, nothing said
+    more = page("text: Printers & scanners", "button: Add device", "link: Get help", title="Settings")
+    assert s._decide(more).get("quiet")                    # the model saw nothing that matters
+
+
+def test_an_idle_user_gets_one_plain_check_in(monkeypatch):
+    s, events = _session(monkeypatch, [HOME] * 4000, flow="settings")
+    _fast(monkeypatch, idle_seconds=0.3)
+    monkeypatch.setattr(guide, "model_step", lambda *a, **k: {"say": "Start with **Add device** to find your printer.",
+                                                              "done": False, "blocked": False, "target": None})
+    s.start()
+    _pause(1.2)
+    s.command("stop")
+    _wait(s)
+    says = [e["say"] for e in events if e["type"] == "guide" and e["status"] == "active"]
+    nudges = [x for x in says if x.startswith("Did you get to **Add device**?")]
+    assert len(nudges) == 1 and says.count("Start with **Add device** to find your printer.") == 1
+    assert all(e["choices"] == [] for e in events if e["type"] == "guide")      # a message, not buttons
+
+
+def test_no_check_in_while_the_page_is_busy(monkeypatch):
+    busy_page = page("text: Windows Update", "text: Downloading updates - 45%", "button: Pause updates", title="Settings")
+    s, events = _session(monkeypatch, [busy_page] * 4000, flow="settings")
+    _fast(monkeypatch, idle_seconds=0.2)
+    monkeypatch.setattr(guide, "model_step", lambda *a, **k: {"say": "Updates are downloading.", "done": False,
+                                                              "blocked": False, "target": None, "wait": 0})
+    s.start()
+    _pause(0.8)
+    s.command("stop")
+    _wait(s)
+    assert not any(e["say"].startswith("Did you") for e in events if e["type"] == "guide")
+
+
+def test_the_model_can_say_a_step_takes_longer(monkeypatch):
+    s, events = _session(monkeypatch, [HOME] * 4000, flow="settings")
+    _fast(monkeypatch, idle_seconds=0.2)
+    monkeypatch.setattr(guide, "model_step", lambda *a, **k: {"say": "Watch the video to the end.", "done": False,
+                                                              "blocked": False, "target": None, "wait": 600})
+    s.start()
+    _pause(0.8)
+    s.command("stop")
+    _wait(s)
+    assert not any(e["say"].startswith("Did you") for e in events if e["type"] == "guide")
+
+
+def test_an_error_is_told_at_once(monkeypatch):
+    broken = page("text: Printers & scanners", "button: Add device", "list item: Microsoft Print to PDF",
+                  "text: Couldn't connect to the printer", title="Settings")
+    s, events = _session(monkeypatch, [HOME] * 5 + [broken] * 4000, flow="settings")
+    _fast(monkeypatch, min_seconds_between_steps=100)      # normally no second step for 100 seconds
+    prompts_seen = []
+
+    def fake(system, user, validate, model=None):
+        prompts_seen.append(user)
+        return validate({"say": "It couldn't reach the printer." if "SOMETHING LOOKS WRONG" in user else "Printers page.",
+                         "target": 0})
+    monkeypatch.setattr("agent.llm.ask_json", fake)
+    s.start()
+    _pause(0.8)
+    s.command("stop")
+    _wait(s)
+    says = [e["say"] for e in events if e["type"] == "guide"]
+    assert "It couldn't reach the printer." in says
+    assert "Couldn't connect to the printer" in prompts_seen[-1].split("SOMETHING LOOKS WRONG", 1)[1]
+
+
+def test_a_dialog_that_pops_up_is_explained(monkeypatch):
+    s, events = _session(monkeypatch, [HOME] * 4000, flow="settings")
+    dialog = page("text: Printer installation failed. Access is denied.", "button: OK", title="Add Printer")
+    front = {"h": 42}
+    real_read = guide.screen.read_window
+    monkeypatch.setattr(guide.screen, "read_window", lambda h: dialog if h == 99 else real_read(h))
+    monkeypatch.setattr(guide.screen, "foreground_handle", lambda: front["h"])
+    monkeypatch.setattr(guide.screen, "window_title", lambda h: "Add Printer" if h == 99 else "Settings")
+    monkeypatch.setattr(guide.screen, "is_dialog", lambda h: h == 99)
+    seen = []
+
+    def fake(goal, p, said, popup=False, **k):
+        seen.append(popup)
+        return {"say": "Windows says access is denied, so IT needs to add it." if popup else "Printers page.",
+                "done": False, "blocked": popup, "target": None}
+    monkeypatch.setattr(guide, "model_step", fake)
+    s.start()
+    _pause(0.3)
+    front["h"] = 99
+    _pause(0.4)
+    s.command("stop")
+    _wait(s)
+    blocked = [e for e in events if e["type"] == "guide" and e["status"] == "blocked"]
+    assert seen.count(True) == 1 and "access is denied" in blocked[0]["say"]      # told once, with a ticket offer
+    assert blocked[0]["choices"][0]["label"] == "Raise a ticket"
+
+
+def test_what_the_user_writes_is_answered_from_the_screen(monkeypatch):
+    s, events = _session(monkeypatch, [HOME] * 4000, flow="settings")
+    told = []
+
+    def fake(goal, p, said, told="", **k):
+        if told:
+            told_list.append(told)
+            return {"say": "No printer is listed yet: click **Add device** and wait for it to search.", "done": False,
+                    "blocked": False, "target": None}
+        return {"say": "Printers page.", "done": False, "blocked": False, "target": None}
+    told_list = told
+    monkeypatch.setattr(guide, "model_step", fake)
+    s.start()
+    _pause(0.3)
+    s.tell("I don't see my printer anywhere")
+    _pause(0.3)
+    s.command("stop")
+    _wait(s)
+    assert told == ["I don't see my printer anywhere"]
+    assert any("click **Add device**" in e["say"] for e in events if e["type"] == "guide")
+
+
+def test_a_new_request_typed_while_guiding_is_handed_back(monkeypatch):
+    s, events = _session(monkeypatch, [HOME] * 4000, flow="settings")
+    handed = []
+    s.on_request = handed.append
+    monkeypatch.setattr(guide, "model_step", lambda goal, p, said, told="", **k: (
+        {"say": "", "other": True} if told else {"say": "Printers page.", "done": False, "blocked": False, "target": None}))
+    s.start()
+    _pause(0.3)
+    s.tell("where is my wifi password")
+    _wait(s)
+    assert handed == ["where is my wifi password"] and not s.active
+    assert not any(e.get("status") == "stopped" for e in events)       # no goodbye: the chat answers the new request
+
+
+def test_the_check_in_names_the_suggested_step():
+    assert guide.nudge("Here you can:\n- **A** x\nStart with **Firewall & network protection**.").startswith(
+        "Did you get to **Firewall & network protection**?")
+    assert guide.nudge("Make sure the printer is on.").startswith("Did you manage to do that step?")
+
+
+def test_replies_about_the_screen_go_to_the_guide():
+    from desktop import bridge
+    for text in ("I can't find Add device", "it says access denied", "nothing happens when I click it", "what now?",
+                 "I clicked it"):
+        assert bridge._ABOUT_SCREEN.search(text), text
+    for text in ("open msword", "check my disk space", "my wifi is slow"):
+        assert not bridge._ABOUT_SCREEN.search(text), text
+
+
+@pytest.mark.parametrize("text, app", [("open msword", "word"), ("open MS Word", "word"), ("launch microsoft excel", "excel"),
+                                       ("open ms-outlook", "outlook"), ("open ppt", "powerpoint"), ("open winword", "word"),
+                                       ("open file explorer", "explorer"), ("start microsoft teams", "teams")])
+def test_other_names_for_an_app_open_the_app(text, app):
+    assert COMPUTER_USE.quick_pick(text) == {"task": "open_app", "app": app, "reason": ""}
+
+
+def test_a_search_with_no_matching_site_opens_a_search_page_not_a_random_site():
+    results = [{"title": "YouTube", "url": "https://www.youtube.com/"},
+               {"title": "Use a security key - Google Help", "url": "https://support.google.com/x"}]
+    assert COMPUTER_USE.pick_site(results, "heygen") is None
+    plan = COMPUTER_USE.plan_find_site({"query": "heygen"}, results)
+    assert "google.com/search" in plan["steps"][0]["args"]["url"] and "none of the results" in plan["diagnosis"]
+    assert COMPUTER_USE.pick_site([{"title": "HeyGen - AI video", "url": "https://app.heygen.com/"}], "heygen")
+    assert COMPUTER_USE.pick_site([{"title": "Adobe Acrobat Reader", "url": "https://get.adobe.com/reader/"}], "adobe acrobat")

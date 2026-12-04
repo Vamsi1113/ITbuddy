@@ -88,6 +88,11 @@ def _host(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def settings_window(page: str | None) -> str:
+    """The title of the window a Settings page opens in: most are in the Settings app, Windows Security is its own app."""
+    return r"windows security" if page == "windows_security" else r"^settings$"
+
+
 def auto_spec(proposal: dict) -> dict | None:
     """A guide for whatever the approved plan opened: a Settings page, a website, an app or a folder.
     Documents and notes are not guided: what they contain is never read."""
@@ -98,7 +103,9 @@ def auto_spec(proposal: dict) -> dict | None:
         title = re.sub(r"\s+in\s+(?:your\s+default\s+browser|chrome|edge|firefox)$", "", title, flags=re.IGNORECASE)
         title = title[:1].upper() + title[1:60]
         if tool in ("open_settings_page", "start_password_reset"):
-            return None if tool == "start_password_reset" else {"flow": "auto", "window": r"^settings$", "title": title}
+            if tool == "start_password_reset":
+                return None
+            return {"flow": "auto", "window": settings_window(args.get("page")), "title": title}
         if tool == "open_website":
             url = str(args.get("url") or "")
             host = _host(url)
