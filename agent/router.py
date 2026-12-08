@@ -77,7 +77,9 @@ _HOW_ANYWHERE = re.compile(r"(?<!\w)how\s+(?:do|can|could|to|should|would)(?!\w)
 
 # The ticket desk's own requests (also what the "Raise a ticket" and "Check ticket status" buttons send).
 _TICKET_DESK = re.compile(r"^\s*(?:raise\s+a\s+ticket\s+for\s+it(?!\w)|show\s+(?:me\s+)?my\s+tickets(?!\w)|"
-                          r"(?:what\s+is\s+the\s+)?status\s+of\s+(?:ticket\s+)?[a-z]{2,5}-\d+)", re.IGNORECASE)
+                          r"(?:what\s+is\s+the\s+)?status\s+of\s+(?:ticket\s+)?(?:[a-z][a-z0-9]{1,9}-\d+|inc\d{5,10}))|"
+                          r"(?<!\w)(?:inc\d{5,10}|itb-\d+)(?!\w)|"
+                          r"^\s*(?:please\s+)?(?:add|update|tell\s+it|reply)\b.{0,40}\b(?:my\s+)?ticket(?!\w)", re.IGNORECASE)
 
 
 def fast_route(request: str) -> dict | None:
@@ -86,9 +88,16 @@ def fast_route(request: str) -> dict | None:
         return {"agent": "it_request", "question": ""}
     if close_target(request):
         return {"agent": "performance", "question": ""}
+    if (re.search(r"(?<!\w)(jira|servicenow)(?!\w)", request, re.IGNORECASE)
+            and re.search(r"(?<!\w)(tickets?|incidents?|requests?)(?!\w)", request, re.IGNORECASE)):
+        return {"agent": "it_request", "question": ""}           # "raise a ServiceNow ticket for ..." : the ticket desk
+    if (re.search(r"(?<!\w)(share ?point|jira|servicenow)(?!\w)", request, re.IGNORECASE)
+            and not re.match(r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:the\s+|my\s+)?(?:share ?point|jira|servicenow)"
+                             r"(?:\s+(?:site|website|portal|page))?\s*[.!]?\s*$", request, re.IGNORECASE)):
+        return {"agent": "autopilot", "question": ""}           # SharePoint documents, ITSM records: the connector tools
     if COMPUTER_USE.quick_pick(request):
         return {"agent": "computer_use", "question": ""}
-    if re.search(r"(?<!\w)(power ?shell|servicenow|intune)(?!\w)", request, re.IGNORECASE):
+    if re.search(r"(?<!\w)(power ?shell|servicenow|intune|share ?point|jira)(?!\w)", request, re.IGNORECASE):
         return {"agent": "autopilot", "question": ""}
     if _AUTOPILOT.match(request) and not _HOWTO_QUESTION.match(request):
         return {"agent": "autopilot", "question": ""}

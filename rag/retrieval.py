@@ -478,6 +478,9 @@ def make_citation(row: dict) -> str:
         name = url[3:].split("#")[0]
     elif url.startswith("ticket:"):
         return f"[ticket {url[7:]}]"
+    elif row.get("doc_type") == "sop" and url.startswith("https://"):     # an SOP synced from SharePoint
+        version = row.get("version") or "1"
+        return f"[{row.get('title') or heading} v{version} § {heading} – {url.split('#')[0]}]"
     elif url.startswith("sop/"):
         version = row.get("version") or "1"
         return f"[{row.get('title') or url[4:].split('#')[0]} v{version} § {heading}]"   # SOP id, version, section

@@ -45,6 +45,19 @@ _ABOUT_SCREEN = re.compile(r"(?<!\w)(i (?:can'?t|cannot|don'?t) (?:see|find)|not
                            r"how do i|it'?s asking|asks? (?:me )?for|popped up|pop-?up|message)(?!\w)", re.IGNORECASE)
 
 
+def for_the_guide(text: str) -> bool:
+    """While Tobi is guiding, everything typed is about the page unless it is plainly a new request Tobi already knows
+    ("open msword", "install zoom"). Anything unclear goes to the guide too, which hands real new requests back."""
+    t = text.replace("’", "'")
+    from agent.specialists import COMPUTER_USE
+    if _ABOUT_SCREEN.search(t) or COMPUTER_USE.TELLING.search(t):
+        return True
+    try:
+        return not COMPUTER_USE.quick_pick(t)
+    except Exception:
+        return True
+
+
 class Api:
     """Exposed to the page. Public methods are callable from JavaScript; EVERYTHING ELSE MUST START WITH AN UNDERSCORE:
     pywebview walks every public attribute of this object and recurses into it (a public window reference made it
@@ -95,6 +108,22 @@ class Api:
         except Exception:
             pass                          # the window may be closing
 
+    def _notify(self, text: str) -> None:
+        """Something happened outside a request (IT updated a ticket): say it in the chat."""
+        self._memory.add("assistant", text)
+        self._note_unread()
+        self._push(type="notice", text=text)
+
+    def _start_background(self) -> None:
+        """The ticket watcher and the SharePoint SOP sync. Both stay quiet until their connector is set up."""
+        from connectors.itsm import Watcher
+        from connectors.sharepoint import SopSync
+        if getattr(self, "_watchers", None):
+            return
+        self._watchers = [Watcher(self._notify), SopSync()]
+        for w in self._watchers:
+            w.start()
+
     def _get_graph(self):
         if self._graph is None:
             from agent.graph import build_graph
@@ -130,7 +159,7 @@ class Api:
                 self._memory.add("user", text)
                 g.command(_GUIDE_COMMAND.get(said.group(1).lower().replace("\u2019", "'"), "next"))
                 return {"ok": True, "guide": True}
-            if g.listening or _ABOUT_SCREEN.search(text.replace("\u2019", "'")):
+            if for_the_guide(text):
                 # an answer about the page ("I don't see that button", "it says access denied"): the guide replies,
                 # and hands it back here if it turns out to be a new request
                 self._memory.add("user", text)

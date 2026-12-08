@@ -307,17 +307,41 @@ def _service_desk(state: State) -> dict:
         ticket = _open_ticket(state, choice["title"], choice["summary"], choice["category"], choice["priority"])
         return {"ticket": ticket, "outcome": "escalated",
                 "proposal": {"diagnosis": f"I understood your request as: {choice['summary']}", "fix": "escalate"}}
-    if choice["action"] == "status":
+    if choice["action"] == "comment":
+        out = _run(runner, "add_ticket_comment", {"ticket": choice["ticket"], "comment": choice["summary"]}, approved=True)
+        text = (f"Added to **{out['ref']}**{' in ' + out['system'] if out.get('system') else ''}: \"{choice['summary']}\". "
+                "IT will see it there." if out.get("ok") else out.get("error", "I could not add that to the ticket."))
+    elif choice["action"] == "status":
         out = _run(runner, "get_ticket", {"ticket": choice["ticket"]})
-        text = (f"Ticket {out['ref']} \"{out['title']}\" is {out['status']} (priority {out['priority']}, opened "
-                f"{out['created']})." if out.get("ok") else out.get("error", "I could not find that ticket."))
+        text = _status_text(out)
     else:
         out = _run(runner, "list_my_tickets")
         rows = out.get("tickets", [])
         text = ("You have no tickets yet." if not rows else "Your most recent tickets:\n\n" + "\n".join(
-            f"- **{t['ref']}** {t['title']} — {t['status']}, {t['priority']}, opened {t['created']}" for t in rows))
+            f"- **{t['ref']}** {t['title']} — {t['status']}" + (f", {t['priority']}" if t.get("priority") else "")
+            + (f", opened {t['created']}" if t.get("created") else "") + (f" · {t['system']}" if t.get("system") else "")
+            for t in rows))
     return {"diagnostics": {"tickets": out}, "tool_calls": runner.calls_made, "outcome": "no_action",
             "proposal": {"diagnosis": text, "fix": None}}
+
+
+def _status_text(out: dict) -> str:
+    if not out.get("ok"):
+        return out.get("error", "I could not find that ticket.")
+    where = f" in {out['system']}" if out.get("system") else ""
+    opened = f", opened {out['created']}" if out.get("created") else ""
+    text = f"Ticket **{out['ref']}**{where} \"{out['title']}\" is **{out['status']}** (priority {out['priority'] or 'not set'}{opened})."
+    if out.get("assigned_to"):
+        text += f" {out['assigned_to']} is working on it."
+    if out.get("resolution"):
+        text += f"\n\nResolution: {out['resolution']}"
+    for c in out.get("comments") or []:
+        text += f"\n\n{c.get('by') or 'IT'} wrote ({str(c.get('at') or '')[:16].replace('T', ' ')}): \"{str(c.get('text') or '').strip()[:400]}\""
+    if out.get("url"):
+        text += f"\n\n[Open it in {out.get('system') or 'the IT portal'}]({out['url']})"
+    if out.get("note"):
+        text += f"\n\n({out['note']})"
+    return text
 
 
 def _diagnose_computer_use(state: State) -> dict:
@@ -494,8 +518,17 @@ def verify_node(state: State) -> dict:
 def _ticket_line(ticket: dict | None) -> str:
     if not ticket:
         return ""
-    return (f"I opened ticket **{ticket['ref']}** (priority {ticket['priority']}) for the IT team with everything "
-            "I found, so you do not need to explain it again. Ask me \"status of " + ticket["ref"] + "\" any time.")
+    where = f" in {ticket['system']}" if ticket.get("system") and not ticket.get("sync_error") else ""
+    link = f" ([open it]({ticket['url']}))" if ticket.get("url") else ""
+    line = (f"I opened ticket **{ticket['ref']}**{where} (priority {ticket['priority']}){link} for the IT team with "
+            "everything I found, so you do not need to explain it again. Ask me \"status of " + ticket["ref"] + "\" any time")
+    if ticket.get("system") and not ticket.get("sync_error"):
+        line += ", and I'll tell you here when IT updates it or replies"
+    line += "."
+    if ticket.get("sync_error"):
+        line += (f" {ticket['system']} could not be reached just now, so it is saved here and I'll send it there "
+                 "automatically as soon as it answers.")
+    return line
 
 
 def report_node(state: State) -> dict:

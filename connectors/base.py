@@ -108,9 +108,21 @@ register(Connector("intune", "Intune (managed devices)", "Device compliance and 
                    "cloud", ("intune",), ("M365_CLIENT_ID",), "Uses the same Entra app as Microsoft 365."))
 register(Connector("defender", "Defender (security alerts)", "Read security alerts through Microsoft Graph.", "cloud",
                    ("defender",), ("M365_CLIENT_ID",), "Uses the same Entra app as Microsoft 365."))
-register(Connector("servicenow", "ServiceNow (ITSM)", "Create and read incidents in ServiceNow.", "cloud",
+register(Connector("servicenow", "ServiceNow (ITSM)", "Raise incidents, follow their status and IT's replies, add "
+                   "comments. Tickets Tobi raises go here when it is connected.", "cloud",
                    ("servicenow",), ("SERVICENOW_INSTANCE", "SERVICENOW_USER", "SERVICENOW_PASSWORD"),
-                   "Set the instance name (for example dev12345), a service account and its password."))
+                   "Set the instance name (for example dev12345), a service account and its password. A free "
+                   "Personal Developer Instance from developer.servicenow.com works."))
+register(Connector("jira", "Jira Service Management (ITSM)", "The free ServiceNow alternative: raise requests in your "
+                   "IT service desk, follow their status and the agents' replies, add comments.", "cloud",
+                   ("jira",), ("JIRA_SITE", "JIRA_EMAIL", "JIRA_API_TOKEN"),
+                   "Create a free Jira Service Management site (IT service management template), then set the site "
+                   "(yourcompany.atlassian.net), your Atlassian e-mail and an API token from id.atlassian.com."))
+register(Connector("sharepoint", "SharePoint (SOPs and documents)", "Keeps the company SOP library in sync with the "
+                   "knowledge base, searches and reads site documents, uploads files and makes company-only links.",
+                   "cloud", ("sharepoint",), ("M365_CLIENT_ID",),
+                   "Uses the same Entra app as Microsoft 365 (add the delegated permissions Sites.Read.All and "
+                   "Files.ReadWrite.All), then set connectors.sharepoint.site in config.yaml and sign in to Microsoft 365."))
 
 
 # ---------------------------------------------------------------------------

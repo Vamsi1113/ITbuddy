@@ -52,8 +52,13 @@ SUBAGENTS: tuple[SubAgent, ...] = (
              "that need several steps or systems. Turn on Autopilot mode in the settings to send everything here.",
              (), "", ("Read the budget file in my Documents.", "Summarise my unread email.")),
     SubAgent("service_desk", "Service desk (tickets)", "🎫", "Special agents",
-             "Raises, lists and tracks IT tickets with the findings attached. Can also create ServiceNow incidents.",
-             ("it_request", "servicenow"), "tickets", ("I need a new keyboard.", "Status of ITB-0003")),
+             "Raises, lists and tracks IT tickets with the findings attached, in ServiceNow or Jira Service Management "
+             "when connected, and tells you in the chat when IT updates or replies to one.",
+             ("it_request", "servicenow", "jira"), "tickets", ("I need a new keyboard.", "Status of INC0010023")),
+    SubAgent("sharepoint", "SharePoint agent", "📁", "Special agents",
+             "Keeps the company SOPs from SharePoint in the knowledge base, finds and reads site documents, uploads "
+             "files and makes company-only view links.",
+             ("sharepoint",), "sharepoint", ("Find the VPN SOP on SharePoint.", "Upload Documents/report.pdf to SharePoint.")),
     SubAgent("computer_use", "Computer use", "🖱️", "Special agents",
              "Opens websites and apps, installs approved software, writes notes in Notepad, runs the test-portal download.",
              ("computer_use",), "desktop", ("Open YouTube in Chrome.", "Install 7-Zip.")),

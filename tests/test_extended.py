@@ -20,7 +20,7 @@ SAMPLE_ARGS = {"host": "www.microsoft.com", "port": 443, "setting": "developer_m
                "helpful": "yes", "correction": "", "ticket_ref": "ITB-0001", "symptom": "vpn drops",
                "resolution": "Reinstalled the VPN client and rebooted.",
                "file": "", "path": "Downloads", "folder": "Downloads", "pattern": "*.nomatch", "offset": 0, "number": 1,
-               "count": 3, "incident": "INC0010023", "unread_only": "no", "title": "Test", "summary": "Test", "priority": "P3",
+               "count": 3, "incident": "INC0010023", "request": "IT-12", "unread_only": "no", "title": "Test", "summary": "Test", "priority": "P3",
                "package": "7-Zip", "browser": "default", "command": "Get-Date", "purpose": "test",
                "content": "x", "mode": "create", "to": "a@b.com", "subject": "s", "body": "b", "start": "2026-01-01T10:00",
                "end": "2026-01-01T11:00", "attendee": "", "short_description": "t", "description": "d",

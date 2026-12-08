@@ -47,7 +47,7 @@ def _authority() -> str:
 
 def wanted_scopes() -> str:
     scopes: list[str] = ["offline_access", "User.Read"]
-    for cid in ("microsoft365", "intune", "defender"):
+    for cid in ("microsoft365", "intune", "defender", "sharepoint"):
         if CONNECTORS[cid].enabled():
             scopes += (cfg("connectors", cid, "scopes", default=[]) or [])
     return " ".join(dict.fromkeys(scopes))
@@ -156,7 +156,7 @@ def _guarded(fn):
                   "password and can only do what you are allowed to do.",
       summary="Sign in to Microsoft 365")
 def m365_sign_in() -> dict:
-    if (e := ensure("microsoft365")):
+    if (e := ensure("microsoft365")) and CONNECTORS["sharepoint"].status() != "ready":
         return e
     dev = _session.get("device")
     if not dev or time.time() > dev["expires_at"]:

@@ -289,6 +289,8 @@
                        blocked: ['bad', `${e.title} · needs IT`], stopped: ['bad', 'Guiding stopped'] }[e.status] || ['warn', 'Guiding'];
         addRow({ who: 'in', html: `<span class="pill ${pill[0]}">${esc(pill[1])}</span>${md(e.say || '')}` });
         if (e.choices && e.choices.length) addChoices(e.choices);
+      } else if (e.type === 'notice') {               // news from outside a request: IT updated a ticket
+        addRow({ who: 'in', html: `<span class="pill warn">Ticket update</span>${md(e.text || '')}` });
       } else if (e.type === 'error') {
         typingOff(); liveBadge(false); setBusy(false);
         addRow({ who: 'in', html: `<span class="pill bad">Something went wrong</span>${md(e.message || '')}` });

@@ -239,6 +239,7 @@ def main() -> int:
         _ready.set()
         if not testing:
             watchdog(window, sys.argv)
+            api._start_background()                 # ticket updates from ServiceNow / Jira, SOP sync from SharePoint
         time.sleep(0.5)
         if show_now:
             api.show_chat()

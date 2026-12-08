@@ -697,8 +697,8 @@ def chat_reply(request: str, history: list | None = None) -> str:
 def intake(request: str) -> dict:
     def validate(d: dict) -> dict:
         action = str(d.get("action", "")).strip().lower()
-        if action not in ("create", "list", "status"):
-            raise ValueError('"action" must be create, list or status')
+        if action not in ("create", "list", "status", "comment"):
+            raise ValueError('"action" must be create, list, status or comment')
         out = {"action": action, "ticket": str(d.get("ticket") or "").strip()}
         if action == "create":
             title = str(d.get("title") or "").strip()
@@ -710,8 +710,12 @@ def intake(request: str) -> dict:
                        category=category if category in tickets.CATEGORIES else "service_request",
                        priority=priority if priority in tickets.PRIORITIES else "P3",
                        summary=str(d.get("summary") or request).strip()[:800])
-        elif action == "status" and not any(ch.isdigit() for ch in out["ticket"]):
+        elif action in ("status", "comment") and not any(ch.isdigit() for ch in out["ticket"]):
             out["action"] = "list"
+        if out["action"] == "comment":
+            out["summary"] = str(d.get("summary") or "").strip()[:1500]
+            if not out["summary"]:
+                out["action"] = "status"
         return out
 
     return ask_json(prompts.IT_REQUEST, f"User request: {request.strip()[:600]}", validate)
@@ -1333,10 +1337,21 @@ class ComputerUse:
             "expected_file": None, "verify": "steps_ok", "guide": {"flow": "settings", "window": _settings_window(page)},
         }
 
+    # The user telling what they did or see ("I have opened print to pdf", "it says access denied"): never an order
+    TELLING = re.compile(r"^\s*(?:(?:ok(?:ay)?|so|now|yes|yeah|well|hey|hi|done|right)\b[\s,.!]*)*"
+                         r"(?:i\s*['’]?\s*(?:ve|m|d)|i)(?:\s+(?:have|had|am|was|just|already|now|then|also|been))*\s+"
+                         r"(?:opened|clicked|pressed|tapped|selected|chose|chosen|picked|went|gone|got|found|tried|did|done|"
+                         r"see|saw|seen|can\s+see|am\s+on|on|in|at|seeing|navigated|reached|typed|entered|followed|"
+                         r"restarted|turned|checked|added|removed|switched|looking)(?!\w)"
+                         r"|^\s*(?:it|this|that|there|the\s+(?:page|screen|window|button|option))\s*"
+                         r"(?:['’]s|is|says|said|shows|showing|has|gives|gave|asks|asked|popped)(?!\w)", re.IGNORECASE)
+
     def quick_pick(self, request: str) -> dict | None:
         """Recognise "open <site/app>" and "install <catalogue program>" without a model call. None = not one of these."""
         text = request.strip()
         low = text.lower()
+        if self.TELLING.search(text):
+            return None                            # a report of what they did or see: the router reads it in context
         exact = self._exact_pick(text) or self._settings_pick(text)
         if exact:
             return exact

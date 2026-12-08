@@ -596,3 +596,42 @@ def test_a_search_with_no_matching_site_opens_a_search_page_not_a_random_site():
     assert "google.com/search" in plan["steps"][0]["args"]["url"] and "none of the results" in plan["diagnosis"]
     assert COMPUTER_USE.pick_site([{"title": "HeyGen - AI video", "url": "https://app.heygen.com/"}], "heygen")
     assert COMPUTER_USE.pick_site([{"title": "Adobe Acrobat Reader", "url": "https://get.adobe.com/reader/"}], "adobe acrobat")
+
+
+@pytest.mark.parametrize("text", ["I have opened print to pdf", "I opened Microsoft Print to PDF", "ok I've clicked add device",
+                                  "i'm on the bluetooth page now", "it says the printer is offline", "I see two printers"])
+def test_telling_tobi_what_you_did_is_never_taken_as_an_order(text):
+    from desktop import bridge
+    assert COMPUTER_USE.quick_pick(text) is None
+    assert bridge.for_the_guide(text)
+
+
+@pytest.mark.parametrize("text, guide_it", [("open msword", False), ("install zoom", False), ("where is my wifi password", True),
+                                            ("why is it so slow", True), ("what is this one for?", True)])
+def test_while_guiding_only_plain_new_requests_leave_the_guide(text, guide_it):
+    from desktop import bridge
+    assert bridge.for_the_guide(text) is guide_it
+
+
+def test_a_message_is_answered_even_while_a_step_is_still_being_worked_out(monkeypatch):
+    s, events = _session(monkeypatch, [HOME] * 4000, flow="settings")
+    _fast(monkeypatch, step_seconds=30)
+    slow = threading.Event()
+
+    def fake(goal, p, said, told="", **k):
+        if told:
+            return {"say": "That's **Microsoft Print to PDF**: it saves a PDF file, it doesn't print on paper.",
+                    "done": False, "blocked": False, "target": None}
+        slow.wait(5)                                       # the first look takes the model a long time
+        return {"say": "Printers page.", "done": False, "blocked": False, "target": None}
+    monkeypatch.setattr(guide, "model_step", fake)
+    s.start()
+    _pause(0.3)
+    started = time.monotonic()
+    s.tell("I have opened print to pdf")
+    while not any("Microsoft Print to PDF" in e.get("say", "") for e in events) and time.monotonic() - started < 3:
+        _pause(0.05)
+    assert time.monotonic() - started < 2                 # not stuck behind the slow first look
+    slow.set()
+    s.command("stop")
+    _wait(s)

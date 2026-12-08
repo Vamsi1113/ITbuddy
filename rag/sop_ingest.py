@@ -120,8 +120,9 @@ def parse_sop(path: Path):
     effective = str(meta.get("effective_date") or "")
     odcs = odc_list(meta.get("odc"))
     title = str(meta.get("title") or sop_id)
-    chunks = parse_markdown_file(path, doc_id=f"sop/{sop_id}", base_url=f"sop/{sop_id}", source_system="sop",
-                                 trust=1.0, doc_type="sop", text=text)
+    source_url = str(meta.get("source_url") or "")
+    chunks = parse_markdown_file(path, doc_id=f"sop/{sop_id}", base_url=source_url or f"sop/{sop_id}",
+                                 source_system=str(meta.get("source_system") or "sop"), trust=1.0, doc_type="sop", text=text)
     for c in chunks:
         c.title = f"{sop_id} {title}"
         c.version = version
@@ -139,16 +140,22 @@ def parse_sop(path: Path):
     return sop_id, chunks
 
 
-def ingest_sop_files(sop_dir: Path | None = None, force: bool = False) -> dict:
-    """Index every SOP in kb_sop/. Unchanged sections are skipped; sections and SOPs that were removed are deleted."""
+def sop_dirs() -> list[Path]:
+    """kb_sop/ and the SOPs synced from SharePoint (connectors/sharepoint.py)."""
+    return [SOP_DIR, ROOT / "data" / "sharepoint" / "sops"]
+
+
+def ingest_sop_files(sop_dir: Path | list | None = None, force: bool = False) -> dict:
+    """Index every SOP in kb_sop/ and the SharePoint copy. Unchanged sections are skipped; sections and SOPs that were
+    removed are deleted."""
     from rag.ingest import _upsert_with_embedding
-    sop_dir = sop_dir or SOP_DIR
+    dirs = [d for d in (sop_dir if isinstance(sop_dir, list) else [sop_dir] if sop_dir else sop_dirs()) if d.exists()]
     stats = {"files_scanned": 0, "chunks_added": 0, "chunks_skipped": 0, "chunks_deleted": 0, "errors": []}
-    if not sop_dir.exists():
+    if not dirs:
         return stats
     dense = _embedder.dense_enabled()
     present: set[str] = set()
-    for path in sorted(p for p in sop_dir.rglob("*") if p.suffix.lower() in _SUFFIXES):
+    for path in sorted(p for d in dirs for p in d.rglob("*") if p.suffix.lower() in _SUFFIXES):
         if path.name.upper().startswith("README"):
             continue
         stats["files_scanned"] += 1

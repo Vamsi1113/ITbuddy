@@ -158,8 +158,9 @@ def sop_text(sop_id: str, limit: int = 2600) -> str:
 
 
 def guide_context(spec: dict) -> tuple[str, str]:
-    """What the guide follows besides the screen: (kind, text). kind is "sop", "kb", "web" or "" (nothing found).
-    Company SOP first, then the knowledge base, then one help page found on the web (read as untrusted text)."""
+    """What the guide follows besides the screen: (kind, text). kind is "sop", "kb", "sharepoint", "web" or "" (nothing
+    found). Company SOP first, then the knowledge base (which holds the SOPs synced from SharePoint), then a company
+    document found on SharePoint, then one help page found on the web (read as untrusted text)."""
     if spec.get("sop"):
         text = sop_text(spec["sop"])
         if text:
@@ -178,6 +179,13 @@ def guide_context(spec: dict) -> tuple[str, str]:
             text = "\n\n".join(p for p in parts if p.strip())
             if text.strip():
                 return "kb", text[:2600]
+    except Exception:
+        pass
+    try:                                       # a company document on SharePoint (read live)
+        from connectors.sharepoint import best_document
+        text, url = best_document(goal)
+        if text.strip():
+            return "sharepoint", f"[{url}]\n{text[:2400]}"
     except Exception:
         pass
     try:

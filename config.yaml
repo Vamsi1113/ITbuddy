@@ -322,7 +322,27 @@ connectors:
     enabled: false
     scopes: [SecurityAlert.Read.All]
   servicenow:
-    enabled: false           # needs SERVICENOW_INSTANCE, SERVICENOW_USER, SERVICENOW_PASSWORD in .env
+    enabled: true            # needs SERVICENOW_INSTANCE, SERVICENOW_USER, SERVICENOW_PASSWORD in .env
+  jira:
+    enabled: true            # Jira Service Management: needs JIRA_SITE, JIRA_EMAIL, JIRA_API_TOKEN in .env
+    service_desk: ""         # project key or name of the service desk (empty = the first one)
+    request_type: ""         # request type name for Tobi's tickets (empty = "Get IT help" or similar)
+  sharepoint:
+    enabled: true            # needs M365_CLIENT_ID in .env and the Microsoft 365 sign-in (or SHAREPOINT_CLIENT_SECRET)
+    site: ""                 # for example https://contoso.sharepoint.com/sites/ITServiceDesk (or SHAREPOINT_SITE_URL)
+    library: Documents       # the document library
+    sop_folder: SOPs         # folder in the library that holds the SOPs (synced into the knowledge base)
+    share_folder: Shared by Tobi    # where uploads go
+    sync_minutes: 10         # how often the SOP folder is checked for new or changed files
+    max_upload_mb: 100
+    scopes: [Sites.Read.All, Files.ReadWrite.All]
+
+# Tickets: Tobi keeps its own copy of every ticket and raises it on the IT platform when one is connected.
+tickets:
+  backend: auto              # auto | servicenow | jira | local (auto = the first ready one in "order", else local)
+  order: [servicenow, jira]
+  requester_email: ""        # who tickets are for (empty = TICKET_REQUESTER_EMAIL, else the Windows sign-in)
+  watch_seconds: 120         # how often open tickets are checked for status changes and IT's replies
 
 # Live view: the interface shows a docked panel with screenshots of what the agent just did (a browser opening, a
 # folder, a file written ...). Screenshots stay on this computer (data/live) and are never sent to the model.
