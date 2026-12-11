@@ -31,6 +31,7 @@ def _decline(monkeypatch, agent, tool, request):
 
 
 def test_after_no_the_other_options_are_buttons(monkeypatch):
+    monkeypatch.setattr(specialists, "is_slowness", lambda request: False)     # the plain diagnose-and-fix path
     state = _decline(monkeypatch, "performance", "close_process", "my computer is very slow")
     labels = [c["label"] for c in state["choices"]]
     assert labels == ["See what uses memory", "Open Task Manager", "Raise a ticket"]
@@ -129,7 +130,7 @@ def test_the_printer_access_answer_lets_the_user_add_a_reason():
 @pytest.mark.parametrize("followup, rewritten", [("exact", False), ("choice", True)])
 def test_a_clicked_option_is_understood_the_right_way(monkeypatch, followup, rewritten):
     asked = []
-    monkeypatch.setattr(memory, "standalone", lambda request, history, force=False: asked.append(force) or request)
+    monkeypatch.setattr(memory, "understand", lambda request, history, force=False: asked.append(force) or {"request": request})
     monkeypatch.setattr(graph_module.router, "route", lambda request: {"agent": "none", "question": ""})
     monkeypatch.setattr(specialists, "chat_reply", lambda request, history=None: "Sure.")
     graph = graph_module.build_graph(MemorySaver())

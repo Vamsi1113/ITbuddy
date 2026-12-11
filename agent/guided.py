@@ -188,6 +188,13 @@ def guide_context(spec: dict) -> tuple[str, str]:
             return "sharepoint", f"[{url}]\n{text[:2400]}"
     except Exception:
         pass
+    try:                                       # or on Google Drive (the stand-in where SharePoint is not reachable)
+        from connectors.gdrive import best_document as drive_document
+        text, url = drive_document(goal)
+        if text.strip():
+            return "sharepoint", f"[{url}]\n{text[:2400]}"
+    except Exception:
+        pass
     try:
         from connectors.web import read_webpage, web_search
         hits = web_search(f"{goal} Windows 11 steps")

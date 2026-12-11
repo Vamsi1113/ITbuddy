@@ -28,6 +28,19 @@ model:
   reasoning: null
   request_timeout_seconds: 180
 
+memory:
+  # Tobi remembers the chat. The newest max_turns messages are kept word for word; past that the oldest are
+  # summarised by the model into a running summary and only the newest keep_after_compact stay word for word.
+  # The desktop app saves the chat to `file` after every message and loads it back on start (New chat clears it).
+  max_turns: 30              # user + assistant messages kept word for word (15 exchanges)
+  keep_after_compact: 12     # newest messages kept word for word after compacting
+  turn_chars: 1200           # each stored message is cut to this
+  summary_chars: 1800        # the running summary of older messages stays under this
+  prompt_chars: 6000         # how much of the conversation a prompt gets (the summary always comes first)
+  resume_hours: 24           # a saved chat older than this is not loaded back
+  file: data/memory/chat.json
+  understand: true           # work out unclear or misspelled messages before routing (one short model call)
+
 guide:
   # After Tobi opens a page (password reset, a Settings page) it reads that window as text and tells the user each
   # next step. Read-only: nothing is clicked or typed, and password boxes are never read.
@@ -124,6 +137,9 @@ desktop:
   # name -> executable. Only these apps can be opened.
   # A value ending in ":" is a Windows URI (opened with the shell); anything else is an executable name that is
   # looked up on PATH and in the Windows "App Paths" registry. Add your own apps here.
+  # Closing apps, windows and browser tabs (close_window) works like clicking X / Ctrl+W, after the user's OK.
+  # An app running as administrator (Task Manager) ignores that: Windows then asks the user (UAC) to allow it.
+  close_admin_windows_with_uac: true
   allowed_apps:
     notepad: notepad.exe
     calculator: calc.exe
@@ -336,6 +352,17 @@ connectors:
     sync_minutes: 10         # how often the SOP folder is checked for new or changed files
     max_upload_mb: 100
     scopes: [Sites.Read.All, Files.ReadWrite.All]
+  gdrive:
+    # Google Drive, the stand-in for SharePoint (for example on an AVD without SharePoint access).
+    # Needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env (OAuth client "Desktop app"), then "sign in to Google Drive".
+    enabled: true
+    sop_folder: Tobi SOPs    # Drive folder (name, id or its drive.google.com address) holding the SOPs to sync
+    share_folder: Shared by Tobi    # where uploads go (created if missing)
+    sync_minutes: 10
+    max_upload_mb: 100
+    link_scope: anyone       # a view link without an e-mail: anyone (with the link) | domain (only your Workspace domain)
+    domain: ""               # for link_scope: domain, for example contoso.com
+    scopes: [https://www.googleapis.com/auth/drive]
 
 # Tickets: Tobi keeps its own copy of every ticket and raises it on the IT platform when one is connected.
 tickets:

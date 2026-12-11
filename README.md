@@ -120,7 +120,7 @@ part that can run on one machine without those systems, and is honest about the 
 | 5 Software and patching | Read-only inventory, recent changes, update state, approved catalogue. Installs and patches become tickets (need MDM) |
 | 6 Asset lifecycle | Not built (needs MDM/CMDB). Model, serial and OS are readable |
 | 7 Ticketing | Built-in ticket desk with context package, forwarded to ServiceNow or Jira Service Management when connected (live status, IT's replies in the chat, comments). Not built: SLA, approvals, change management |
-| 8 Knowledge and memory | Keyword search over `kb/*.md` with sources. Not built: vector search, per-user memory, learning loop |
+| 8 Knowledge and memory | Keyword search over `kb/*.md` with sources. SOPs synced from SharePoint or, where SharePoint is not reachable (AVD), from a Google Drive folder (see CONNECTORS_SETUP.md). Chat memory: the last 30 messages word for word, older ones compacted into a running summary by the model, saved to `data/memory/chat.json` so a restart keeps the chat (`memory:` in config.yaml). Unclear or misspelled messages are understood and restated before routing. Not built: per-user long-term memory, learning loop |
 | 9 Security | Antivirus, firewall, threats, link heuristics, quick scan, secret redaction. Not built: EDR, host isolation, mailbox purge, SIEM export |
 | 10 Cloud and email admin | Not built (needs Microsoft 365 / Google Workspace admin connectors) |
 | 11 Computer use | Control by accessibility name (Pywinauto) for allowed apps, one scripted browser task, plan approved as a whole. Not built: screenshot/vision control, remote sessions, recording |

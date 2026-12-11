@@ -114,7 +114,7 @@ def catalogue_text(specs: list[ToolSpec]) -> str:
 # Importing the modules registers their tools. Keep this at the bottom.
 from tools import (account, automation, browser, desktop, devices, fileops, knowledge, logs, network,  # noqa: E402,F401
                    org_context, org_rules, pdfprint, performance, printing, security, settings, software, storage,
-                   screen, tickets)
+                   screen, tickets, windows)
 
 # RAG tools – import after base tools so they can override/extend the howto domain.
 # Safe to import even if optional RAG dependencies are absent (graceful degradation).
@@ -126,7 +126,7 @@ except Exception:
 
 # Connectors: files, PowerShell, web, Microsoft 365 / Intune / Defender / SharePoint, ServiceNow, Jira Service Management. Each registers its own tools.
 try:
-    from connectors import files, jira_sm, msgraph, servicenow, sharepoint, shell, web  # noqa: F401
+    from connectors import files, gdrive, jira_sm, msgraph, servicenow, sharepoint, shell, web  # noqa: F401
 except Exception:  # a broken connector must never stop the original tools
     import logging
     logging.getLogger("connectors").exception("Connectors could not be loaded")

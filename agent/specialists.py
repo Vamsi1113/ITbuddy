@@ -21,7 +21,7 @@ from pathlib import Path
 import psutil
 
 from agent import prompts
-from agent.llm import MalformedOutput, ask_json
+from agent.llm import MalformedOutput, ModelError, ask_json
 from appconfig import cfg
 from safety import policy
 from safety.policy import PolicyError, ToolRunner
@@ -490,6 +490,24 @@ def close_proposal(name: str, pid: int) -> dict:
             "steps": [{"tool": "close_process", "args": {"pid": pid}, "label": summary}]}
 
 
+def _running_process(name: str) -> dict | None:
+    """The main process of an app that may be closed ({"pid", "name"}), for an app that runs without a window."""
+    from tools import windows
+    from tools.performance import protection_reason
+    key = windows._app_key(name)
+    wanted = windows._process_names(key) | {f"{key.replace(' ', '')}.exe"}
+    best = None
+    for p in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            if (p.info["name"] or "").lower() in wanted and protection_reason(p.info["pid"]) is None:
+                mem = p.info["memory_info"].rss if p.info["memory_info"] else 0
+                if best is None or mem > best[0]:
+                    best = (mem, {"pid": p.info["pid"], "name": p.info["name"]})
+        except psutil.Error:
+            continue
+    return best[1] if best else None
+
+
 def only_asks(request: str) -> bool:
     """True when the user only wants to know something (no fix asked for)."""
     text = request.strip()
@@ -554,6 +572,141 @@ def memory_overview_text(health: dict, drives: dict) -> str:
     if full:
         text += (f"\n\nYour {full[0]['drive']} drive is getting full. If you'd like, ask me to clean up temporary files "
                  "and I'll show you how much I can free before I touch anything.")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# "My computer is slow": measure, explain WHY like a colleague would, then let the user choose what to do
+# ---------------------------------------------------------------------------
+_SLOW = re.compile(r"(?<!\w)(slow\w*|lag\w*|hang(?:s|ing)?|hung|freez\w*|froze\w*|sluggish|stuck|not\s+responding|"
+                   r"takes?\s+(?:forever|ages|too\s+long)|taking\s+(?:forever|ages)|heat\w*|overheat\w*|hot|"
+                   r"fans?\s+(?:is\s+|are\s+)?(?:loud|noisy|running)|crawl\w*|speed\s+(?:it\s+|this\s+)?up|"
+                   r"(?:make|run)\s+(?:it\s+)?faster|performance|unresponsive|jerky|stutter\w*)(?!\w)", re.IGNORECASE)
+_DEVICE = re.compile(r"(?<!\w)(pc|computer|laptop|system|machine|desktop|windows|device|it|everything|apps?|"
+                     r"programs?|chrome|edge|teams|outlook|excel|word|browser)(?!\w)", re.IGNORECASE)
+
+_APP_NAMES = {"chrome": "Chrome", "msedge": "Edge", "firefox": "Firefox", "teams": "Teams", "ms-teams": "Teams",
+              "outlook": "Outlook", "olk": "Outlook", "winword": "Word", "excel": "Excel", "powerpnt": "PowerPoint",
+              "onenote": "OneNote", "code": "VS Code", "claude": "Claude", "slack": "Slack", "zoom": "Zoom",
+              "msedgewebview2": "Edge WebView", "explorer": "File Explorer",
+              "svchost": "Windows background services", "memcompression": "Windows memory compression",
+              "msmpeng": "Microsoft Defender antivirus", "searchhost": "Windows Search", "onedrive": "OneDrive",
+              "dwm": "the Windows display manager", "system": "Windows itself", "java": "Java", "python": "Python",
+              "javaw": "Java", "acrobat": "Adobe Acrobat", "acrord32": "Adobe Reader", "spotify": "Spotify",
+              "discord": "Discord", "whatsapp": "WhatsApp", "notepad": "Notepad", "steam": "Steam"}
+
+
+# Processes other apps are built on: never offered for closing (Teams, Outlook and Tobi's own window would break).
+_SHARED_PARTS = {"msedgewebview2.exe", "runtimebroker.exe", "applicationframehost.exe", "dllhost.exe", "conhost.exe"}
+
+
+def app_label(process_name: str) -> str:
+    """chrome.exe -> Chrome: the name people know."""
+    stem = re.sub(r"\.exe$", "", (process_name or "").strip(), flags=re.IGNORECASE)
+    return _APP_NAMES.get(stem.lower(), stem[:1].upper() + stem[1:] if stem else "an app")
+
+
+def is_slowness(request: str) -> bool:
+    """A complaint that the computer or an app is slow, laggy, freezing or hot (not a question about one number)."""
+    text = request or ""
+    return bool(_SLOW.search(text)) and (bool(_DEVICE.search(text)) or len(text.split()) <= 6) and not close_target(text)
+
+
+def _gb(mb: float) -> str:
+    return f"{mb / 1024:.1f} GB" if mb >= 1000 else f"{round(mb)} MB"
+
+
+def slowness_findings(health: dict, procs: dict, reboot: dict, disks: dict) -> dict:
+    """What the measurements say, worked out in Python so the explanation is built on facts, not guesses."""
+    cpu = health.get("cpu_percent")
+    ram = health.get("ram_percent")
+    heavy = []
+    for a in (procs.get("top_apps") or [])[:5]:
+        if a.get("memory_mb", 0) >= 400 or a.get("cpu_percent", 0) >= 8:
+            shared = a["name"].lower() in _SHARED_PARTS        # used inside other apps: closing it breaks them
+            heavy.append({"app": app_label(a["name"]), "process": a["name"], "pid": a["pid"],
+                          "memory": _gb(a["memory_mb"]), "memory_mb": a["memory_mb"], "cpu_percent": a["cpu_percent"],
+                          "processes": a.get("processes", 1), "can_close": bool(a.get("closable")) and not shared,
+                          **({"note": "a shared part that other apps use to show their windows"} if shared else {})})
+    days = reboot.get("days_since_last_restart")
+    if days is None and health.get("uptime_hours") is not None:
+        days = round(health["uptime_hours"] / 24, 1)
+    system = next((d for d in disks.get("drives") or [] if str(d.get("drive", "")).upper().startswith("C")), None)
+    pressure = []
+    if isinstance(ram, (int, float)) and ram >= 85:
+        pressure.append(f"memory (RAM) is {ram:g}% full, so Windows has to keep moving data to the disk")
+    if isinstance(cpu, (int, float)) and cpu >= 70:
+        pressure.append(f"the processor is {cpu:g}% busy, so everything else has to wait its turn")
+    if reboot.get("restart_pending"):
+        pressure.append("a restart is pending after updates")
+    if isinstance(days, (int, float)) and days >= 7:
+        pressure.append(f"the computer has not been restarted for {days:g} days")
+    if system and system.get("used_percent", 0) >= 90:
+        pressure.append(f"the C: drive is {system['used_percent']:g}% full ({system['free_gb']:g} GB free)")
+    busy = bool((isinstance(ram, (int, float)) and ram >= 85) or (isinstance(cpu, (int, float)) and cpu >= 70))
+    return {"cpu_percent": cpu, "ram_percent": ram, "ram_used_gb": health.get("ram_used_gb"),
+            "ram_total_gb": health.get("ram_total_gb"), "heavy_apps": heavy, "days_since_restart": days,
+            "restart_pending": bool(reboot.get("restart_pending")),
+            "c_drive": ({"free_gb": system["free_gb"], "used_percent": system["used_percent"]} if system else None),
+            "under_load_now": busy, "pressure": pressure}
+
+
+def slowness_choices(findings: dict) -> list[dict]:
+    """What the user can pick: close one of the heavy apps (asks first), free disk space, or look themselves."""
+    from agent import choices as ch
+    out = []
+    for a in findings.get("heavy_apps") or []:
+        if a["can_close"] and len(out) < 2:
+            out.append(ch.send(f"Close {a['app']}", f"Close {a['process']} (PID {a['pid']})",
+                               f"Uses {a['memory']}" + (f" across {a['processes']} processes" if a["processes"] > 1 else "")
+                               + ". I ask first; unsaved work in it would be lost"))
+    drive = findings.get("c_drive")
+    if drive and drive.get("used_percent", 0) >= 90:
+        out.append(ch.send("Free up disk space", "Clean up temporary files on my C drive",
+                           "I show how much can be freed before anything is deleted"))
+    out.append(ch.send("Open Task Manager", "open task manager", "Save your work and close apps yourself"))
+    return out[:ch.MAX_CHOICES]
+
+
+def explain_slowness(request: str, findings: dict, history: list | None = None) -> str:
+    """The reply: why it is slow, in plain words, and what we can do about it. Falls back to a plain-Python text."""
+    from agent.memory import as_text
+    earlier = f"EARLIER CONVERSATION:\n{as_text(history, 1500)}\n\n" if history else ""
+    user = f"{earlier}USER SAID: {request.strip()[:400]}\n\nFINDINGS (measured just now):\n{json.dumps(findings, default=str)}"
+
+    def validate(d: dict) -> dict:
+        text = str(d.get("answer") or "").strip()
+        if not text:
+            raise ValueError('"answer" must be non-empty text')
+        return {"answer": text}
+
+    try:
+        return ask_json(prompts.SLOW_PC, user, validate)["answer"]
+    except ModelError:
+        return slowness_text(findings)
+
+
+def slowness_text(f: dict) -> str:
+    """The same explanation without the model (it is down): facts, the likely reason, and the choice."""
+    apps = f.get("heavy_apps") or []
+    named = ", ".join(f"**{a['app']}** ({a['memory']}" + (f", {a['cpu_percent']:g}% CPU" if a["cpu_percent"] >= 5 else "")
+                      + ")" for a in apps[:3])
+    if f.get("under_load_now"):
+        text = f"Yes, I can see why it feels slow: {'; '.join(f['pressure'][:2])}."
+        if named:
+            text += f" The apps using the most right now are {named}."
+    else:
+        text = (f"Right now your computer isn't under heavy load (processor {f.get('cpu_percent')}%, memory "
+                f"{f.get('ram_percent')}% used), so the slowness probably comes and goes.")
+        if f.get("pressure"):
+            text += f" What I do see: {'; '.join(f['pressure'])}."
+        if named:
+            text += f" The heaviest apps are {named}."
+    closable = [a["app"] for a in apps if a["can_close"]][:2]
+    if closable:
+        text += f"\n\nWe can ease it by closing {' or '.join(closable)} (save your work first). Which would you like me to do?"
+    else:
+        text += "\n\nTell me when it happens (which app, what you were doing) and I'll look again at that moment."
     return text
 
 
@@ -1346,6 +1499,78 @@ class ComputerUse:
                          r"|^\s*(?:it|this|that|there|the\s+(?:page|screen|window|button|option))\s*"
                          r"(?:['’]s|is|says|said|shows|showing|has|gives|gave|asks|asked|popped)(?!\w)", re.IGNORECASE)
 
+    # "close the task manager", "can u close settings urself", "quit word", "end task teams", "close this youtube tab"
+    _CLOSE = re.compile(
+        r"^\s*(?:(?:please|pls|plz|can|could|would|will|you|u|ya|just|only|now|then|ok(?:ay)?|so|and|also|tobi|hey|"
+        r"go\s+ahead\s+and|i\s+want\s+(?:you\s+|u\s+)?to|want\s+(?:you\s+|u\s+)?to)[\s,]+)*"
+        r"(close|quit|exit|shut(?:\s+down)?|kill|end(?:\s+task)?|terminate|stop)(?:\s+(?:down|out|off))?\s+"
+        r"(?:the\s+|my\s+|this\s+|that\s+|all\s+(?:the\s+|my\s+)?|current\s+|open\s+|opened\s+)*(.+?)"
+        r"(?:\s+(?:for\s+me|yourself|urself|by\s+(?:yourself|urself|ur\s+self|your\s+self)|itself|on\s+(?:your|ur)\s+own|"
+        r"now|please|pls|plz|too|as\s+well|also))*[\s.!?]*$", re.IGNORECASE)
+    _CLOSE_NOT = re.compile(r"(?<!\w)(it|this|that|them|those|these|everything|all|ticket|tickets|account|case|incident|"
+                            r"request|session|vpn|connection|meeting|call|chat|conversation|guid\w*|pid|port|loop)(?!\w)",
+                            re.IGNORECASE)
+    _TAB = re.compile(r"(?<!\w)tabs?(?!\w)", re.IGNORECASE)
+
+    def _close_pick(self, text: str) -> dict | None:
+        m = self._CLOSE.match(text)
+        if not m or "(pid" in text.lower():
+            return None
+        verb, rest = m.group(1).lower(), m.group(2).strip(" .,!?\"'")
+        if self._TAB.search(rest):                     # a browser tab: "close the youtube tab in chrome"
+            browser = next((b for b in ("chrome", "edge", "firefox") if re.search(rf"(?<!\w){b}(?!\w)", rest, re.I)), "")
+            tab = re.sub(r"(?i)(?<!\w)(?:tabs?|in|on|of|from|the|google|chrome|microsoft|edge|firefox|browser|current|"
+                         r"open|opened|this|that|active)(?!\w)", " ", rest)
+            return {"task": "close_app", "name": browser or "browser", "what": "tab", "tab": " ".join(tab.split()),
+                    "reason": ""}
+        what = "window" if re.search(r"(?i)(?<!\w)(?:this|that|current|front)\s+window(?!\w)", text) else "app"
+        name = re.sub(r"(?i)\s+(?:app|application|window|windows|program|apps|task|process)$", "", rest).strip()
+        if not name or len(name.split()) > 4 or self._CLOSE_NOT.fullmatch(name) or self._CLOSE_NOT.search(name.split()[0]):
+            return None
+        from tools import windows
+        if not (windows.known_app(name) or windows.find(name)):
+            return None                                # "close my ticket", "stop the printer": not a window
+        return {"task": "close_app", "name": self.app_alias(name).lower(), "what": what,
+                "end": verb in ("kill", "end", "end task", "terminate"), "reason": ""}
+
+    def plan_close_app(self, choice: dict) -> dict:
+        """Close what the user named: its windows (like clicking X), a browser tab (Ctrl+W), or, for an app that runs
+        without a window, its process (needs the user's OK; unsaved work is lost)."""
+        from tools import windows
+        name, what = choice.get("name", ""), choice.get("what") or "app"
+        if what == "tab":
+            browser = {"chrome": "Chrome", "edge": "Edge", "firefox": "Firefox"}.get(name, "the browser")
+            tab = choice.get("tab", "")
+            label = f"Close the {tab} tab in {browser}" if tab else f"Close the tab that is showing in {browser}"
+            if windows._browser_window(name if name != "browser" else "", tab) is None:
+                return {"diagnosis": "I can't see a browser window open, so there is no tab to close.", "fix": None, "reason": ""}
+            return {"diagnosis": f"I can close that tab for you ({label[6:]}).", "fix": "computer_use_task", "reason": "",
+                    "risk": policy.R1, "summary": label, "verify": "steps_ok", "expected_file": None,
+                    "what_changes": "That one tab closes (like pressing Ctrl+W). Your other tabs stay open.",
+                    "steps": [{"tool": "close_window", "args": {"name": name, "what": "tab", **({"tab": tab} if tab else {})},
+                               "label": label}]}
+        wins = windows.find(name)
+        label = self._APP_NAMES.get(name, wins[0]["title"].split(" - ")[-1] if wins else name.title())
+        if not wins:
+            proc = _running_process(name)
+            if proc and choice.get("end"):
+                summary, changes = _describe("close_process", {"pid": proc["pid"]}, {})
+                return {"diagnosis": f"{label} has no open window, but it is running in the background "
+                                     f"({proc['name']}, process {proc['pid']}).", "reason": "", "fix": "close_process",
+                        "summary": summary, "what_changes": changes, "risk": TOOLS["close_process"].risk,
+                        "steps": [{"tool": "close_process", "args": {"pid": proc["pid"]}, "label": summary,
+                                   "domain": "performance"}], "verify": "steps_ok", "expected_file": None}
+            return {"diagnosis": f"{label} isn't open on your screen, so there's nothing to close.", "fix": None, "reason": ""}
+        count = f"its {len(wins)} windows" if len(wins) > 1 and what == "app" else "it"
+        admin = any(windows.is_admin_window(w) for w in wins[:3])
+        changes = (f"{label} closes, like clicking its X. If something isn't saved, it asks you first."
+                   + (f" {label} runs as administrator, so Windows will ask you to allow this (a UAC prompt): choose Yes."
+                      if admin else ""))
+        return {"diagnosis": f"I can close {label} for you" + (f" ({count})." if count != "it" else "."),
+                "fix": "computer_use_task", "reason": "", "risk": policy.R1, "summary": f"Close {label}",
+                "what_changes": changes, "verify": "steps_ok", "expected_file": None,
+                "steps": [{"tool": "close_window", "args": {"name": name, "what": what}, "label": f"Close {label}"}]}
+
     def quick_pick(self, request: str) -> dict | None:
         """Recognise "open <site/app>" and "install <catalogue program>" without a model call. None = not one of these."""
         text = request.strip()
@@ -1355,6 +1580,9 @@ class ComputerUse:
         exact = self._exact_pick(text) or self._settings_pick(text)
         if exact:
             return exact
+        closing = self._close_pick(text)               # "close task manager", "close the youtube tab", "end teams"
+        if closing:
+            return closing
         from agent import guided
         task = guided.pick(text)
         if task:                                   # "set up MFA", "turn on out of office": open the page and guide

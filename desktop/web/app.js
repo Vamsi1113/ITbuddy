@@ -419,7 +419,15 @@
     $('#opt-autopilot').checked = !!info.autopilot; $('#opt-readonly').checked = !!info.readOnly;
     $('#btn-pin').classList.toggle('on', info.pinned !== false);          // the chat stays on top by default
     $('#status').title = info.model || '';
-    greet();
+    const back = info.restored || {};
+    if (back.turns && back.turns.length) restore(back); else greet();
+  }
+
+  // the app was restarted: show the end of the saved chat, so it is clear what Tobi still remembers
+  function restore(back) {
+    addSys(back.summary || back.more ? 'Earlier in this chat (older messages are kept as a summary)' : 'Earlier in this chat');
+    back.turns.forEach((t) => addRow({ who: t.who, html: md(t.text), meta: false }));
+    addSys('Picked up where we left off · New chat starts fresh');
   }
 
   const SUGGEST = ['My computer is slow', 'My printer is not printing', 'Open YouTube in Chrome', 'Install 7-Zip', 'How do I connect to the VPN?', 'I forgot my password'];

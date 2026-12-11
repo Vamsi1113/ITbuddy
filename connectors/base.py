@@ -123,6 +123,11 @@ register(Connector("sharepoint", "SharePoint (SOPs and documents)", "Keeps the c
                    "cloud", ("sharepoint",), ("M365_CLIENT_ID",),
                    "Uses the same Entra app as Microsoft 365 (add the delegated permissions Sites.Read.All and "
                    "Files.ReadWrite.All), then set connectors.sharepoint.site in config.yaml and sign in to Microsoft 365."))
+register(Connector("gdrive", "Google Drive (SOPs and documents)", "The stand-in for SharePoint: keeps the SOPs in a Drive "
+                   "folder in sync with the knowledge base, searches and reads Drive documents, uploads files and "
+                   "shares them view-only.", "cloud", ("gdrive",), ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
+                   "Create an OAuth client of type Desktop app in Google Cloud (with the Google Drive API switched on), "
+                   "put its id and secret in .env, then say \"sign in to Google Drive\". See CONNECTORS_SETUP.md."))
 
 
 # ---------------------------------------------------------------------------

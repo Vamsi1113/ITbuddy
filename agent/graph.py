@@ -41,6 +41,7 @@ class State(TypedDict, total=False):
     cu_choice: dict        # Computer Use: the task already picked while routing
     history: list          # earlier turns of this chat [{"role": "user"|"assistant", "text"}]
     original_request: str  # what the user typed, before a follow-up was made standalone
+    understood: str        # one line telling the user what Tobi understood (only when the message needed working out)
     followup: str          # a clicked option: "exact" (use as is) | "choice" (an answer to Tobi's question)
     choices: list          # the clickable options under the reply (see agent/choices.py)
     chat_text: str         # the reply as shown next to those options (without a list the buttons repeat)
@@ -119,6 +120,20 @@ def _guided_r3_ok(key: str) -> set:
     return set(GUIDED.get(key, {}).get("r3_ok") or ())
 
 
+def _worth_understanding(request: str) -> bool:
+    """A message the fixed rules do not recognise is worth one short model call to understand it. Clear commands
+    ("open youtube", "show my tickets") and greetings skip it, so they stay instant."""
+    import os
+    if not cfg("memory", "understand", default=True) or os.environ.get("IT_BUDDY_NO_UNDERSTAND"):
+        return False
+    if memory.is_plain(request):
+        return False
+    try:
+        return router.fast_route(request) is None
+    except Exception:
+        return True
+
+
 def route_node(state: State) -> dict:
     task_id = state["task_id"]
     request, secret_found = redact(state["request"])
@@ -126,17 +141,26 @@ def route_node(state: State) -> dict:
     history = state.get("history") or []
     followup = state.get("followup")
     answers_tobi = followup == "choice" and bool(history)                 # a clicked answer to Tobi's own question
-    if followup != "exact" and (answers_tobi or memory.needs_context(request, history)):
-        # a follow-up ("close the biggest one"): make it a complete request from the earlier conversation
-        _emit(None, "Reading the earlier conversation")
-        request, more_secrets = redact(memory.standalone(request, history, force=answers_tobi))
+    understood, ask = "", ""
+    if followup != "exact" and (answers_tobi or memory.needs_context(request, history) or _worth_understanding(request)):
+        # a follow-up ("close the biggest one"), or a message that needs working out ("pc v slow wen teams open"):
+        # make it one clear, complete request, using the earlier conversation
+        _emit(None, "Reading the earlier conversation" if history else "Working out what you need")
+        got = memory.understand(request, history, force=answers_tobi)
+        request, more_secrets = redact(got["request"])
         secret_found = secret_found or more_secrets
+        understood, ask = got.get("restated", ""), got.get("ask", "")
         if request != original:
             _emit(None, f"Understood as: {request[:120]}")
     audit.start_task(task_id, request)
     if request != original:
         audit.log_event(task_id, "context", detail={"typed": original, "understood_as": request})
-    base = {"request": request, "original_request": original, "secret_found": secret_found, "tool_calls": 0}
+    base = {"request": request, "original_request": original, "secret_found": secret_found, "tool_calls": 0,
+            **({"understood": understood} if understood else {})}
+    if ask and not policy.sensitive_reason(request):
+        # impossible to tell what they need: one short question instead of a guess
+        audit.log_event(task_id, "route", agent="none", detail={"ask": ask})
+        return {**base, "agent": "none", "outcome": "chat", "question": ask, "understood": ""}
     sensitive = policy.sensitive_reason(request)
     if sensitive:
         reasons = policy.sensitive_reasons(request)
@@ -202,6 +226,8 @@ def diagnose_node(state: State) -> dict:
             return _close_one(state, *specialists.close_target(state["request"]))
         if agent in ("performance", "storage") and specialists.memory_is_unclear(state["request"]):
             return _memory_overview(state)
+        if agent == "performance" and specialists.is_slowness(state["request"]):
+            return _explain_slowness(state)
         return _diagnose(state, DOMAINS[agent])
     except (ModelError, PolicyError) as e:
         return {"outcome": "error", "error": str(e)}
@@ -227,6 +253,30 @@ def _memory_overview(state: State) -> dict:
     return {"diagnostics": {"get_system_health": health, "get_disk_usage": drives},
             "tool_calls": perf.calls_made + disk.calls_made, "outcome": "no_action",
             "proposal": {"diagnosis": text, "fix": None, "reason": ""}}
+
+
+def _explain_slowness(state: State) -> dict:
+    """ "My laptop is so slow": measure (read-only), explain why in plain words, and let the user pick what to do.
+    Nothing is changed here: a pick is a new message that goes through the approval card as usual."""
+    _emit("performance", "Looking at what is using your processor, memory and disk")
+    perf, disk = _runner(state, "performance"), _runner(state, "storage")
+    health = _run(perf, "get_system_health", {}, label="Measuring processor and memory")
+    procs = _run(perf, "get_running_processes", {}, label="Finding the heaviest apps")
+    reboot = _run(perf, "check_pending_reboot", {}, label="Checking when it was last restarted")
+    drives = _run(disk, "get_disk_usage", {}, label="Checking free disk space")
+    diagnostics = {"get_system_health": health, "get_running_processes": procs,
+                   "check_pending_reboot": reboot, "get_disk_usage": drives}
+    calls = perf.calls_made + disk.calls_made
+    if health.get("ok") is False and procs.get("ok") is False:
+        return {"diagnostics": diagnostics, "tool_calls": calls, "outcome": "error",
+                "error": f"I couldn't read how busy your computer is: {health.get('error')}"}
+    ok = lambda d: d if d.get("ok") is not False else {}   # noqa: E731
+    findings = specialists.slowness_findings(ok(health), ok(procs), ok(reboot), ok(drives))
+    _emit("performance", "Working out why it is slow")
+    text = specialists.explain_slowness(state["request"], findings, state.get("history"))
+    audit.log_event(state["task_id"], "proposal", agent="performance", detail={"diagnosis": text[:300], "findings": findings})
+    return {"diagnostics": diagnostics, "tool_calls": calls, "outcome": "no_action",
+            "proposal": {"diagnosis": text, "fix": None, "reason": "", "choices": specialists.slowness_choices(findings)}}
 
 
 def _diagnose(state: State, domain) -> dict:
@@ -361,6 +411,9 @@ def _diagnose_computer_use(state: State) -> dict:
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_website(choice)}
         if choice["task"] == "open_app":
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_app(choice["app"])}
+        if choice["task"] == "close_app":
+            proposal = COMPUTER_USE.plan_close_app(choice)
+            return {"diagnostics": {}, "proposal": proposal, **({} if proposal["fix"] else {"outcome": "no_action"})}
         if choice["task"] == "write_note":
             if choice.get("compose"):            # the user described the content: write it first, show it, then save
                 _emit("computer_use", "Writing the note for you")
@@ -445,7 +498,7 @@ def approval_node(state: State) -> dict:
         "agent": LABELS[state["agent"]],
         "say": proposal.get("ask") or voice.offer(proposal["summary"]),
         "style": "offer" if proposal.get("offer") else "action",
-        "diagnosis": proposal["diagnosis"],
+        "diagnosis": _with_understood(state, proposal["diagnosis"]),
         "summary": proposal["summary"],
         "what_changes": proposal["what_changes"],
         "risk": proposal.get("risk", policy.R1),
@@ -531,6 +584,14 @@ def _ticket_line(ticket: dict | None) -> str:
     return line
 
 
+def _with_understood(state: State, text: str) -> str:
+    """Put the line that says what Tobi understood before the answer, unless the answer already says it."""
+    said = (state.get("understood") or "").strip()
+    if not said or said.lower()[:40] in (text or "").lower():
+        return text
+    return f"{said}\n\n{text}".strip()
+
+
 def report_node(state: State) -> dict:
     outcome = state.get("outcome", "error")
     agent = state.get("agent")
@@ -579,6 +640,8 @@ def report_node(state: State) -> dict:
                     parts.append(_ticket_line(ticket))
         else:
             parts.append(proposal.get("diagnosis", ""))
+    if outcome in ("no_action", "escalated", "unsupported") and parts:
+        parts[0] = _with_understood(state, parts[0])     # "So your laptop freezes when Teams is open ..." first
     report = "\n\n".join(p.strip() for p in parts if p and p.strip())
     try:
         if not options:

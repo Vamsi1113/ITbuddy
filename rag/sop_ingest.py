@@ -141,8 +141,8 @@ def parse_sop(path: Path):
 
 
 def sop_dirs() -> list[Path]:
-    """kb_sop/ and the SOPs synced from SharePoint (connectors/sharepoint.py)."""
-    return [SOP_DIR, ROOT / "data" / "sharepoint" / "sops"]
+    """kb_sop/ and the SOPs synced from SharePoint and Google Drive (connectors/sharepoint.py, connectors/gdrive.py)."""
+    return [SOP_DIR, ROOT / "data" / "sharepoint" / "sops", ROOT / "data" / "gdrive" / "sops"]
 
 
 def ingest_sop_files(sop_dir: Path | list | None = None, force: bool = False) -> dict:
@@ -155,7 +155,8 @@ def ingest_sop_files(sop_dir: Path | list | None = None, force: bool = False) ->
         return stats
     dense = _embedder.dense_enabled()
     present: set[str] = set()
-    for path in sorted(p for d in dirs for p in d.rglob("*") if p.suffix.lower() in _SUFFIXES):
+    chosen: dict[str, list] = {}                     # one copy per SOP: a later folder (SharePoint, Drive) wins
+    for path in (p for d in dirs for p in sorted(d.rglob("*")) if p.suffix.lower() in _SUFFIXES):
         if path.name.upper().startswith("README"):
             continue
         stats["files_scanned"] += 1
@@ -165,6 +166,8 @@ def ingest_sop_files(sop_dir: Path | list | None = None, force: bool = False) ->
             stats["errors"].append(str(e)[:200])
             log.warning("SOP skipped: %s", e)
             continue
+        chosen[sop_id] = chunks
+    for sop_id, chunks in chosen.items():
         doc_id = f"sop/{sop_id}"
         present.add(doc_id)
         existing = {c.chunk_id: c for c in get_document_chunks(doc_id)}
@@ -172,7 +175,7 @@ def ingest_sop_files(sop_dir: Path | list | None = None, force: bool = False) ->
         for chunk in chunks:
             old = existing.get(chunk.chunk_id)
             if (not force and old is not None and old.text == chunk.text and old.version == chunk.version
-                    and old.region == chunk.region and old.status == chunk.status
+                    and old.region == chunk.region and old.status == chunk.status and old.url == chunk.url
                     and list(old.acl_groups or []) == list(chunk.acl_groups or [])
                     and (old.embedding is not None or not dense)):
                 stats["chunks_skipped"] += 1

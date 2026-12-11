@@ -245,30 +245,60 @@ def sop_meta(item: dict, fields: dict) -> dict:
             "source_url": item.get("webUrl", ""), "source_system": "sharepoint"}
 
 
-def _write_local(item: dict, meta: dict, data: bytes) -> Path:
-    """Save one SOP where the SOP indexer reads it: Markdown with front matter, or Word/PDF with a .yaml side file."""
+_META_FIELDS = {"sop_id": ("SOPID", "SOP ID", "SOPNumber", "DocumentID"), "title": ("Title",),
+                "version": ("Version", "SOPVersion"), "effective_date": ("EffectiveDate", "Effective Date"),
+                "owner": ("Owner", "SOPOwner"), "odc": ("ODC", "Location", "Site"), "department": ("Department",),
+                "access_groups": ("AccessGroups", "Access Groups", "Audience"),
+                "status": ("Status", "SOPStatus", "ApprovalStatus")}
+
+
+def merge_own(meta: dict, own: dict, fields: dict | None) -> dict:
+    """The SOP's own front matter (sop_id, version, ODC ...) is kept; a library column or Drive field that is actually
+    filled in wins over it. Where the file came from (source_url, source_system) always comes from the connector."""
+    if not isinstance(own, dict):
+        return meta
+    out = dict(meta)
+    for key, value in own.items():
+        if key in ("source_url", "source_system") or value in (None, ""):
+            continue
+        if key in _META_FIELDS and _field(fields or {}, *_META_FIELDS[key]):
+            continue
+        out[key] = value
+    return out
+
+
+def _write_local(item: dict, meta: dict, data: bytes, target: Path | None = None, fields: dict | None = None) -> Path:
+    """Save one SOP where the SOP indexer reads it: Markdown with front matter, or Word/PDF with a .yaml side file.
+    item needs "relpath" (its path inside the synced folder). target: the local folder (default: SharePoint's).
+    fields: the library columns / Drive fields, which win over the file's own front matter when filled in."""
     import yaml
-    SYNC_DIR.mkdir(parents=True, exist_ok=True)
+    target = target or SYNC_DIR
+    target.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", item["relpath"].replace("/", "__"))[:150]
     suffix = Path(safe).suffix.lower()
     if suffix in (".md", ".txt"):
         text = data.decode("utf-8", errors="replace")
-        if text.startswith("---"):                             # its own front matter: drop it, SharePoint's columns win
-            text = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, count=1, flags=re.DOTALL)
-        path = SYNC_DIR / (Path(safe).stem + ".md")
+        m = re.match(r"\A---\s*\n(.*?)\n---\s*\n", text, flags=re.DOTALL)
+        if m:                                                   # its own front matter: merged, then replaced
+            try:
+                meta = merge_own(meta, yaml.safe_load(m.group(1)) or {}, fields)
+            except yaml.YAMLError:
+                pass
+            text = text[m.end():]
+        path = target / (Path(safe).stem + ".md")
         path.write_text("---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n" + text, encoding="utf-8")
     else:
-        path = SYNC_DIR / safe
+        path = target / safe
         path.write_bytes(data)
         path.with_suffix(".yaml").write_text(yaml.safe_dump(meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return path
 
 
-def _remove_local(local: str) -> None:
-    p = Path(local)
+def _remove_local(local: str, base: Path | None = None) -> None:
+    p, base = Path(local), (base or SYNC_DIR).resolve()
     for f in (p, p.with_suffix(".yaml")):
         try:
-            if f.exists() and SYNC_DIR in f.resolve().parents:
+            if f.exists() and base in f.resolve().parents:
                 f.unlink()
         except OSError:
             pass
@@ -305,7 +335,7 @@ def sync_sops(force: bool = False) -> dict:
                 data = download(item["id"])
                 if old and old.get("local"):
                     _remove_local(old["local"])
-                local = _write_local(item, sop_meta(item, fields), data)
+                local = _write_local(item, sop_meta(item, fields), data, fields=fields)
             except (SharePointError, OSError) as e:
                 stats["errors"].append(f"{item['name']}: {str(e)[:120]}")
                 continue

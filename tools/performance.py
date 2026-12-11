@@ -37,10 +37,18 @@ def _protected_names() -> set[str]:
 
 
 def _own_process_tree() -> set[int]:
-    """This app's own process and its parents are never closed."""
+    """This app's own process, its parents and the chat window's WebView2 are never closed. (Apps Tobi opened for the
+    user are its children too, and those may be closed.)"""
     pids = set()
     try:
-        p = psutil.Process(os.getpid())
+        me = psutil.Process(os.getpid())
+        for c in me.children(recursive=True):
+            try:
+                if c.name().lower() == "msedgewebview2.exe":
+                    pids.add(c.pid)
+            except psutil.Error:
+                pass
+        p = me
         while p is not None:
             pids.add(p.pid)
             p = p.parent()
@@ -90,7 +98,7 @@ def get_system_health() -> dict:
     }
 
 
-@tool("performance", R0, "Top 5 processes by memory and by CPU, and the largest process that may be closed.")
+@tool("performance", R0, "Top processes by memory and CPU, the heaviest apps (processes added up per app), and the largest process that may be closed.")
 def get_running_processes() -> dict:
     procs = []
     for p in psutil.process_iter(["pid", "name"]):
@@ -114,8 +122,9 @@ def get_running_processes() -> dict:
         except psutil.Error:
             pass
     rows = [r for r in rows if r["pid"] not in (0, 4)]
+    apps = _by_app(rows)
     by_mem = sorted(rows, key=lambda r: r["memory_mb"], reverse=True)[:5]
-    by_cpu = sorted(rows, key=lambda r: r["cpu_percent"], reverse=True)[:5]
+    by_cpu = sorted(rows, key=lambda r: r["cpu_percent"], reverse=True)[:3]
     for r in by_mem + by_cpu:
         r["closable"] = protection_reason(r["pid"]) is None
     largest_closable = None
@@ -128,7 +137,38 @@ def get_running_processes() -> dict:
         "top_by_memory": by_mem,
         "top_by_cpu": by_cpu,
         "largest_closable_process": largest_closable,
+        "top_apps": apps,
     }
+
+
+def _by_app(rows: list[dict], limit: int = 4) -> list[dict]:
+    """The heaviest APPS: Chrome or Teams run as dozens of processes, so their memory and CPU are added up per name.
+    "pid" is the app's main process (the one whose parent is not the same app): closing it closes the app."""
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault((r["name"] or "").lower(), []).append(r)
+    apps = []
+    for procs in groups.values():
+        name = procs[0]["name"]
+        main = None
+        for r in sorted(procs, key=lambda r: r["memory_mb"], reverse=True):
+            try:
+                parent = psutil.Process(r["pid"]).parent()
+                if parent is None or parent.name().lower() != name.lower():
+                    main = r
+                    break
+            except psutil.Error:
+                continue
+        main = main or max(procs, key=lambda r: r["memory_mb"])
+        apps.append({"name": name, "processes": len(procs),
+                     "memory_mb": sum(r["memory_mb"] for r in procs),
+                     "cpu_percent": round(sum(r["cpu_percent"] for r in procs), 1),
+                     "pid": main["pid"]})
+    apps.sort(key=lambda a: (a["cpu_percent"] * 40 + a["memory_mb"]), reverse=True)   # 1% CPU ~ 40 MB of weight
+    top = apps[:limit]
+    for a in top:
+        a["closable"] = protection_reason(a["pid"]) is None
+    return top
 
 
 @tool("performance", R1, "Close ONE user process by pid. Protected system processes are refused.",

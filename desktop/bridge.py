@@ -74,8 +74,9 @@ class Api:
         self._pet = None
         self.animating = False              # True while the window slides (the corner clip is then driven by the animation)
         self._anim_lock = threading.Lock()
-        from agent.memory import Conversation
-        self._memory = Conversation()          # earlier messages of this chat ("New chat" clears it)
+        from agent.memory import CHAT_FILE, Conversation
+        # earlier messages of this chat: saved to disk and compacted when long ("New chat" clears it)
+        self._memory = Conversation(compact=True, path=CHAT_FILE)
         self.quitting = False               # True once Quit was chosen (the chat may then really close)
         self._on_shown = None
         self._visible = False
@@ -117,10 +118,11 @@ class Api:
     def _start_background(self) -> None:
         """The ticket watcher and the SharePoint SOP sync. Both stay quiet until their connector is set up."""
         from connectors.itsm import Watcher
+        from connectors.gdrive import DriveSync
         from connectors.sharepoint import SopSync
         if getattr(self, "_watchers", None):
             return
-        self._watchers = [Watcher(self._notify), SopSync()]
+        self._watchers = [Watcher(self._notify), SopSync(), DriveSync()]
         for w in self._watchers:
             w.start()
 
@@ -143,7 +145,14 @@ class Api:
             "side": "left" if self._fix_east else "right",
             "connectorsReady": sum(1 for c in CONNECTORS.values() if c.status() == "ready"),
             "connectorsTotal": len(CONNECTORS),
+            "restored": self._restored(),
         }
+
+    def _restored(self) -> dict:
+        """The chat saved last time (the app was restarted): shown again so the user sees what Tobi remembers."""
+        rows = [{"who": "out" if t["role"] == "user" else "in", "text": t["text"]}
+                for t in self._memory.turns() if t["role"] != "summary"]
+        return {"turns": rows[-12:], "summary": bool(self._memory.summary), "more": max(0, len(rows) - 12)}
 
     # ------------------------------------------------------------------ chat
     def send(self, text: str, followup: str = "") -> dict:

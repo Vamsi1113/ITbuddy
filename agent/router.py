@@ -82,6 +82,9 @@ _TICKET_DESK = re.compile(r"^\s*(?:raise\s+a\s+ticket\s+for\s+it(?!\w)|show\s+(?
                           r"^\s*(?:please\s+)?(?:add|update|tell\s+it|reply)\b.{0,40}\b(?:my\s+)?ticket(?!\w)", re.IGNORECASE)
 
 
+_DRIVE = re.compile(r"(?<!\w)(google\s*drive|g\s*drive|gdrive|g-drive|(?:on|in|from|to)\s+(?:my\s+)?drive)(?!\w)", re.IGNORECASE)
+
+
 def fast_route(request: str) -> dict | None:
     """Obvious requests are routed in Python, so a small model cannot send "open YouTube" to the knowledge base."""
     if _TICKET_DESK.match(request):                       # first: the ticket's description may mention anything
@@ -95,6 +98,10 @@ def fast_route(request: str) -> dict | None:
             and not re.match(r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:the\s+|my\s+)?(?:share ?point|jira|servicenow)"
                              r"(?:\s+(?:site|website|portal|page))?\s*[.!]?\s*$", request, re.IGNORECASE)):
         return {"agent": "autopilot", "question": ""}           # SharePoint documents, ITSM records: the connector tools
+    if (_DRIVE.search(request) and not re.match(
+            r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:the\s+|my\s+)?(?:google\s*drive|g\s*drive|gdrive|my\s+drive)"
+            r"(?:\s+(?:site|website|page|in\s+\w+))?\s*[.!]?\s*$", request, re.IGNORECASE)):
+        return {"agent": "autopilot", "question": ""}           # Drive documents, uploads, sharing: the Drive tools
     if COMPUTER_USE.quick_pick(request):
         return {"agent": "computer_use", "question": ""}
     if re.search(r"(?<!\w)(power ?shell|servicenow|intune|share ?point|jira)(?!\w)", request, re.IGNORECASE):

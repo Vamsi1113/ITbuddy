@@ -1,7 +1,7 @@
 # Tobi SOP library
 
 Every SOP and IT guide that Tobi uses to answer questions and to guide people through tasks, in one place to read or share.
-Exported 03 Dec 2026 by `scripts/export_sop_library.py`.
+Exported 09 Dec 2026 by `scripts/export_sop_library.py`.
 
 **This is a copy.** Tobi reads the originals in `kb_sop/` and `kb/`. Edit those, then run
 `python scripts/export_sop_library.py` to refresh this folder.
