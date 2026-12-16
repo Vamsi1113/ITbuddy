@@ -1523,6 +1523,17 @@ class ComputerUse:
                          r"open|opened|this|that|active)(?!\w)", " ", rest)
             return {"task": "close_app", "name": browser or "browser", "what": "tab", "tab": " ".join(tab.split()),
                     "reason": ""}
+        parts = re.split(r"\s*(?:,|&|\band\b|\bplus\b)\s*", rest, flags=re.I)
+        if len(parts) > 1 and verb in {"close", "quit", "exit"}:
+            from tools import windows
+            names = []
+            for part in parts:
+                key = windows._app_key(re.sub(r"^(?:the|my|close) +", "", part, flags=re.I))
+                if not windows.known_app(key):
+                    return {"task": "clarify", "question": "Which apps should I close? Please give me their names."}
+                if key not in names:
+                    names.append(key)
+            return {"task": "close_apps", "names": names}
         what = "window" if re.search(r"(?i)(?<!\w)(?:this|that|current|front)\s+window(?!\w)", text) else "app"
         name = re.sub(r"(?i)\s+(?:app|application|window|windows|program|apps|task|process)$", "", rest).strip()
         if not name or len(name.split()) > 4 or self._CLOSE_NOT.fullmatch(name) or self._CLOSE_NOT.search(name.split()[0]):
@@ -1530,7 +1541,7 @@ class ComputerUse:
         from tools import windows
         if not (windows.known_app(name) or windows.find(name)):
             return None                                # "close my ticket", "stop the printer": not a window
-        return {"task": "close_app", "name": self.app_alias(name).lower(), "what": what,
+        return {"task": "close_app", "name": windows._app_key(name), "what": what,
                 "end": verb in ("kill", "end", "end task", "terminate"), "reason": ""}
 
     def plan_close_app(self, choice: dict) -> dict:
@@ -1550,9 +1561,12 @@ class ComputerUse:
                     "steps": [{"tool": "close_window", "args": {"name": name, "what": "tab", **({"tab": tab} if tab else {})},
                                "label": label}]}
         wins = windows.find(name)
-        label = self._APP_NAMES.get(name, wins[0]["title"].split(" - ")[-1] if wins else name.title())
+        # Window titles can be document names or untrusted page text. Use the requested app on the card.
+        label = self._APP_NAMES.get(name, name.title())
+        if wins and not windows.known_app(name):
+            label = wins[0]["title"].split(" - ")[-1]
         if not wins:
-            proc = _running_process(name)
+            proc = _running_process(name) if choice.get("end") and name != "explorer" else None
             if proc and choice.get("end"):
                 summary, changes = _describe("close_process", {"pid": proc["pid"]}, {})
                 return {"diagnosis": f"{label} has no open window, but it is running in the background "
@@ -1560,9 +1574,13 @@ class ComputerUse:
                         "summary": summary, "what_changes": changes, "risk": TOOLS["close_process"].risk,
                         "steps": [{"tool": "close_process", "args": {"pid": proc["pid"]}, "label": summary,
                                    "domain": "performance"}], "verify": "steps_ok", "expected_file": None}
-            return {"diagnosis": f"{label} isn't open on your screen, so there's nothing to close.", "fix": None, "reason": ""}
+            if name in {"explorer", "file explorer"}:
+                return {"diagnosis": "I couldn't find a File Explorer window in this Windows session. "
+                                     "I checked minimized windows too. A window on your local PC or another desktop "
+                                     "may be outside my view.", "fix": None, "reason": ""}
+            return {"diagnosis": f"{label} isn't open in this Windows session.", "fix": None, "reason": ""}
         count = f"its {len(wins)} windows" if len(wins) > 1 and what == "app" else "it"
-        admin = any(windows.is_admin_window(w) for w in wins[:3])
+        admin = name not in {"explorer", "file explorer"} and any(windows.is_admin_window(w) for w in wins[:3])
         changes = (f"{label} closes, like clicking its X. If something isn't saved, it asks you first."
                    + (f" {label} runs as administrator, so Windows will ask you to allow this (a UAC prompt): choose Yes."
                       if admin else ""))
@@ -1570,6 +1588,19 @@ class ComputerUse:
                 "fix": "computer_use_task", "reason": "", "risk": policy.R1, "summary": f"Close {label}",
                 "what_changes": changes, "verify": "steps_ok", "expected_file": None,
                 "steps": [{"tool": "close_window", "args": {"name": name, "what": what}, "label": f"Close {label}"}]}
+
+    def plan_close_apps(self, names: list[str]) -> dict:
+        plans = [self.plan_close_app({"name": name, "what": "app"}) for name in names]
+        active = [p for p in plans if p["fix"]]
+        diagnosis = " ".join(p["diagnosis"] for p in plans)
+        if not active:
+            return {"fix": None, "diagnosis": diagnosis}
+        return {"diagnosis": diagnosis, "fix": "computer_use_task", "risk": policy.R1,
+                "summary": "Close " + " and ".join(p["summary"][6:] for p in active),
+                "what_changes": " ".join(p["what_changes"] for p in active),
+                "steps": [p["steps"][0] for p in active], "verify": "steps_ok",
+                "independent_closes": True, "missing": [p["diagnosis"] for p in plans if not p["fix"]],
+                "unseen": [self._APP_NAMES.get(name, name.title()) for name, p in zip(names, plans) if not p["fix"]]}
 
     def quick_pick(self, request: str) -> dict | None:
         """Recognise "open <site/app>" and "install <catalogue program>" without a model call. None = not one of these."""
@@ -1580,6 +1611,10 @@ class ComputerUse:
         exact = self._exact_pick(text) or self._settings_pick(text)
         if exact:
             return exact
+        from agent import desktop_requests
+        app = desktop_requests.pick(text)
+        if app:
+            return app
         closing = self._close_pick(text)               # "close task manager", "close the youtube tab", "end teams"
         if closing:
             return closing
@@ -1649,6 +1684,11 @@ class ComputerUse:
                     break
         if url:
             return {"task": "open_website", "url": url, "browser": browser, "reason": ""}
+        in_browser = re.fullmatch(r"(.+?)\s+(?:in|using|with)\s+(?:chrome|edge|firefox)[.!?]*", rest, re.I)
+        if in_browser and browser != "default" and not self._NOT_WEB.search(rest):
+            term = self._tidy(self._NOUNS.sub(" ", in_browser[1]))
+            if term and len(term.split()) <= 3:
+                return {"task": "find_site", "query": term, "browser": browser, "reason": ""}
         folder = self._FOLDER.search(rest)
         if folder:
             return {"task": "open_folder", "folder": folder.group(1).title(), "reason": ""}
@@ -1668,19 +1708,24 @@ class ComputerUse:
         for name in sorted(apps, key=len, reverse=True):
             if self._whole_word(name, rest):
                 return {"task": "open_app", "app": name, "reason": ""}
-        # A site known only by name ("open heygen"): search for it, then open the best match once the user
-        # approves the address.
+        # A bare name may be a local program. Don't send it to a search engine without a web request.
         if self._NOT_WEB.search(rest):
             return None
         term = site_term(rest)
-        if term.lower() in ("it", "that", "this", "them", "there"):
+        if term.lower() in ("it", "that", "this", "them", "there") or re.search(r"\bone$", term, re.I):
             return None
         if term and len(term.split()) <= 3 and not term.isdigit():
+            if (m and m.group(1).lower() in {"open", "launch", "start", "run"} and browser == "default"
+                    and not re.search(r"\b(web|online|website|site|page)\b", rest, re.I)
+                    and re.fullmatch(r"[\w+ -]{1,60}", term)):
+                return {"task": "lookup_app", "app": term.lower()}
             return {"task": "find_site", "query": term, "browser": browser, "reason": ""}
         return None
 
     # Other names people use for the apps on the allow-list
-    _APP_ALIASES = {"winword": "word", "ppt": "powerpoint", "power point": "powerpoint", "calc": "calculator",
+    _APP_ALIASES = {"file manager": "explorer", "filemanager": "explorer", "filmanager": "explorer",
+                    "fil manager": "explorer", "fileexplorer": "explorer", "kiro ide": "kiro",
+                    "google chrome": "chrome", "winword": "word", "ppt": "powerpoint", "power point": "powerpoint", "calc": "calculator",
                     "file explorer": "explorer", "windows explorer": "explorer", "taskmgr": "task manager",
                     "snip": "snipping tool", "screenshot tool": "snipping tool", "vs-code": "vscode"}
     _MS_PREFIX = re.compile(r"(?i)(?<![\w-])(?:ms|microsoft|msft|office)[\s-]*(word|excel|powerpoint|outlook|teams|onenote|"
@@ -1835,7 +1880,7 @@ class ComputerUse:
             "expected_file": None, "verify": "steps_ok",
         }
 
-    _APP_NAMES = {"vscode": "VS Code", "vs code": "VS Code", "visual studio code": "Visual Studio Code",
+    _APP_NAMES = {"explorer": "File Explorer", "file explorer": "File Explorer", "chrome": "Chrome", "vscode": "VS Code", "vs code": "VS Code", "visual studio code": "Visual Studio Code",
                   "powerpoint": "PowerPoint", "onenote": "OneNote", "7-zip": "7-Zip", "notepad++": "Notepad++"}
 
     def plan_hello_sign_in(self) -> dict:
@@ -2010,7 +2055,9 @@ class ComputerUse:
                     f"It could not be deleted: {results[-1].get('error', 'unknown error')}"}
         if proposal.get("verify") in ("steps_ok", "install"):
             ok = len(results) == len(proposal["steps"]) and all(r.get("ok") for r in results)
-            if proposal["verify"] == "steps_ok":         # a simple task: a one-line "Done!", no Before/After table
+            if proposal["verify"] == "steps_ok":
+                if all(s["tool"] == "close_window" for s in proposal["steps"]):
+                    return {"comparison": [], "fixed": ok, "note": "" if ok else "I couldn't confirm every window closed."}
                 return {"comparison": [], "fixed": ok,
                         "note": "It was opened." if ok else
                                 f"It could not be opened: {results[-1].get('error', 'unknown error')}"}

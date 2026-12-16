@@ -45,11 +45,14 @@ _ABOUT_SCREEN = re.compile(r"(?<!\w)(i (?:can'?t|cannot|don'?t) (?:see|find)|not
                            r"how do i|it'?s asking|asks? (?:me )?for|popped up|pop-?up|message)(?!\w)", re.IGNORECASE)
 
 
-def for_the_guide(text: str) -> bool:
+def for_the_guide(text: str, history=None) -> bool:
     """While Tobi is guiding, everything typed is about the page unless it is plainly a new request Tobi already knows
     ("open msword", "install zoom"). Anything unclear goes to the guide too, which hands real new requests back."""
     t = text.replace("’", "'")
     from agent.specialists import COMPUTER_USE
+    from agent import desktop_requests
+    if desktop_requests.pick(t, history):
+        return False
     if _ABOUT_SCREEN.search(t) or COMPUTER_USE.TELLING.search(t):
         return True
     try:
@@ -168,7 +171,7 @@ class Api:
                 self._memory.add("user", text)
                 g.command(_GUIDE_COMMAND.get(said.group(1).lower().replace("\u2019", "'"), "next"))
                 return {"ok": True, "guide": True}
-            if for_the_guide(text):
+            if for_the_guide(text, self._memory.turns()):
                 # an answer about the page ("I don't see that button", "it says access denied"): the guide replies,
                 # and hands it back here if it turns out to be a new request
                 self._memory.add("user", text)

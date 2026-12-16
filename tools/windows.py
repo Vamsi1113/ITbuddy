@@ -19,6 +19,8 @@ from tools.registry import R1, Param, tool
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.GetForegroundWindow.restype = wt.HWND
+_user32.GetWindow.restype = wt.HWND
+_FOLDER_CLASSES = {"CabinetWClass", "ExploreWClass"}
 _dwm = ctypes.windll.dwmapi
 WM_CLOSE = 0x0010
 _SKIP_TITLES = {"tobi", "tobi pet", "program manager", "windows input experience", "settings host", "microsoft text input application"}
@@ -39,6 +41,7 @@ _KNOWN = {
     "camera": (("windowscamera.exe",), ("camera",)),
     "snipping tool": (("snippingtool.exe",), ("snipping tool",)),
     "vscode": (("code.exe",), ("visual studio code",)),
+    "paint": (("paintstudio.view.exe", "mspaint.exe"), ("paint",)),
 }
 BROWSERS = {"chrome": "chrome.exe", "edge": "msedge.exe", "firefox": "firefox.exe"}
 
@@ -58,35 +61,46 @@ def _cloaked(hwnd: int) -> bool:
     return bool(value.value)
 
 
+def _folder_window(w: dict) -> bool:
+    return w["process"].lower() == "explorer.exe" and w.get("class") in _FOLDER_CLASSES
+
+
 def open_windows() -> list[dict]:
     """Every app window the user can see, topmost first: {"hwnd", "title", "pid", "process"}."""
     rows, own = [], _own_pids()
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def each(hwnd, _):
-        if not _user32.IsWindowVisible(hwnd) or _user32.GetWindow(hwnd, 4):      # 4 = GW_OWNER: a dialog of another
+        if not _user32.IsWindowVisible(hwnd):
             return True
         buf = ctypes.create_unicode_buffer(300)
+        _user32.GetClassNameW(hwnd, buf, 300)
+        cls = buf.value
+        if cls not in _FOLDER_CLASSES and _user32.GetWindow(hwnd, 4):  # GW_OWNER
+            return True
+        buf.value = ""
         _user32.GetWindowTextW(hwnd, buf, 300)
-        title = buf.value.strip()
-        if not title or title.lower() in _SKIP_TITLES or _cloaked(int(hwnd)):
+        title = buf.value.strip() or ("File Explorer" if cls in _FOLDER_CLASSES else "")
+        if not title or (cls not in _FOLDER_CLASSES and title.lower() in _SKIP_TITLES) or _cloaked(int(hwnd)):
             return True
         pid = wt.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        rows.append({"hwnd": int(hwnd), "title": title, "pid": int(pid.value)})
+        rows.append({"hwnd": int(hwnd), "title": title, "pid": int(pid.value), "class": cls,
+                     "minimized": bool(_user32.IsIconic(hwnd))})
         return True
 
     _user32.EnumWindows(each, 0)
     out = []
     for r in rows:
-        if r["pid"] in own:
-            continue
         try:
             r["process"] = psutil.Process(r["pid"]).name()
         except psutil.Error:
             r["process"] = ""
-        if r["process"].lower() in _SKIP_PROCESSES or (r["process"].lower() == "explorer.exe" and
-                                                       r["title"].lower() in ("", "program manager")):
+        # Explorer often starts Tobi. Only its folder frames are eligible, never the shell.
+        if not _folder_window(r) and (r["pid"] in own or r["process"].lower() == "explorer.exe"
+                                      or r["class"] in _FOLDER_CLASSES):
+            continue
+        if r["process"].lower() in _SKIP_PROCESSES:
             continue
         out.append(r)
     return out
@@ -95,7 +109,7 @@ def open_windows() -> list[dict]:
 def _app_key(name: str) -> str:
     from agent.specialists import ComputerUse
     key = ComputerUse.app_alias(" ".join((name or "").lower().split()))
-    return re.sub(r"\s+(?:app|application|window|program|apps|windows)$", "", key).strip()
+    return re.sub(r"\s+(?:app|application|window|program|apps|windows)$", "", key).strip().removesuffix(".exe")
 
 
 def _process_names(key: str) -> set[str]:
@@ -119,16 +133,21 @@ def find(name: str) -> list[dict]:
         return []
     wins = open_windows()
     procs = _process_names(key)
-    titles = _KNOWN.get(key, ((), ()))[1]
+    if key in ("explorer", "file explorer"):
+        return _unique([w for w in wins if _folder_window(w)])
+    # A browser tab or document titled "Kiro" is not a Kiro window.
+    if procs or key in _KNOWN:
+        def belongs(w):
+            process = w["process"].lower()
+            if process in procs:
+                return True
+            if key == "control panel":
+                return _folder_window(w) and w["title"].lower() == key
+            return (process == "applicationframehost.exe" and key in {"calculator", "camera", "settings"}
+                    and w["title"].lower() == key)
+        return _unique([w for w in wins if belongs(w)])
     word = re.compile(r"(?<![\w])" + re.escape(key) + r"(?![\w])", re.IGNORECASE)
-
-    def matches(w: dict) -> bool:
-        t = w["title"].lower()
-        if w["process"].lower() in procs:
-            return key not in ("explorer", "file explorer") or w["title"].lower() != "program manager"
-        return any(x in t for x in titles) or bool(word.search(w["title"]))
-
-    found = [w for w in wins if matches(w)]
+    found = [w for w in wins if word.search(w["title"])]
     if found:
         return _unique(found)
     # a typo or a loose name: compare with the app names and window titles that are open
@@ -158,6 +177,13 @@ def _unique(wins: list[dict]) -> list[dict]:
 def _label(w: dict) -> str:
     title = w["title"]
     return title if len(title) <= 60 else title[:57] + "..."
+
+
+def restore(w: dict) -> None:
+    pid = wt.DWORD()
+    _user32.GetWindowThreadProcessId(w["hwnd"], ctypes.byref(pid))
+    if pid.value == w["pid"]:
+        _user32.ShowWindowAsync(wt.HWND(w["hwnd"]), 9)  # SW_RESTORE
 
 
 def _gone(hwnd: int, wait: float) -> bool:
@@ -198,8 +224,14 @@ def _close_as_admin(w: dict) -> dict:
 
 def _close_one(w: dict, wait: float = 6.0) -> dict:
     hwnd = w["hwnd"]
+    if w["process"].lower() == "explorer.exe":
+        cls, pid = ctypes.create_unicode_buffer(128), wt.DWORD()
+        _user32.GetClassNameW(hwnd, cls, len(cls))
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not _folder_window(w) or cls.value != w["class"] or pid.value != w["pid"]:
+            return {"closed": False, "title": w["title"], "error": "I couldn't confirm the File Explorer window."}
     if not _user32.PostMessageW(wt.HWND(hwnd), WM_CLOSE, 0, 0):
-        if ctypes.get_last_error() == 5:
+        if ctypes.get_last_error() == 5 and not _folder_window(w):
             if cfg("desktop", "close_admin_windows_with_uac", default=True):
                 return _close_as_admin(w)
             return {"closed": False, "title": w["title"], "why": "admin",
@@ -255,7 +287,7 @@ def close_window(name: str, what: str = "app", tab: str = "") -> dict:
         return close_tab(name, tab)
     wins = find(name)
     if not wins:
-        return {"ok": False, "error": f"I can't see {name} open on your screen, so there is nothing to close.",
+        return {"ok": False, "error": f"I couldn't find a matching window for {name} in this Windows session.",
                 "not_open": True}
     targets = wins[:1] if what == "window" else wins
     results = [_close_one(w) for w in targets]
@@ -265,6 +297,13 @@ def close_window(name: str, what: str = "app", tab: str = "") -> dict:
     if left:
         out["error"] = left[0]["error"]
         out["why"] = left[0].get("why", "")
+    elif what == "app" and known_app(name):
+        remaining = find(name)
+        if remaining:
+            label = "File Explorer" if _app_key(name) == "explorer" else name
+            noun = "window" if len(remaining) == 1 else "windows"
+            out.update(ok=False, remaining=len(remaining),
+                       error=f"I still see {len(remaining)} open {label} {noun} in this session.")
     return out
 
 

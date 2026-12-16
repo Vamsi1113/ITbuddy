@@ -13,7 +13,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from agent import autopilot, basis, choices, live, memory, router, specialists, voice
+from agent import desktop_requests, autopilot, basis, choices, live, memory, router, specialists, voice
 from agent.llm import ModelError
 from agent.specialists import COMPUTER_USE, DOMAINS, LABELS
 from appconfig import cfg, data_path
@@ -140,9 +140,17 @@ def route_node(state: State) -> dict:
     original = request
     history = state.get("history") or []
     followup = state.get("followup")
+    # Keep a concrete app target through follow-ups, even when Autopilot is enabled.
+    app_task = None
+    if not policy.sensitive_reason(original):
+        app_task = desktop_requests.pick(request, history)
+        if not app_task and followup != "choice" and (COMPUTER_USE._CLOSE.match(request) or COMPUTER_USE._OPEN.match(request)):
+            picked = COMPUTER_USE.quick_pick(request)
+            if picked and picked["task"] in {"open_app", "lookup_app", "close_app", "close_apps"}:
+                app_task = picked
     answers_tobi = followup == "choice" and bool(history)                 # a clicked answer to Tobi's own question
     understood, ask = "", ""
-    if followup != "exact" and (answers_tobi or memory.needs_context(request, history) or _worth_understanding(request)):
+    if not app_task and followup != "exact" and (answers_tobi or memory.needs_context(request, history) or _worth_understanding(request)):
         # a follow-up ("close the biggest one"), or a message that needs working out ("pc v slow wen teams open"):
         # make it one clear, complete request, using the earlier conversation
         _emit(None, "Reading the earlier conversation" if history else "Working out what you need")
@@ -178,6 +186,9 @@ def route_node(state: State) -> dict:
         ticket = _open_ticket({**state, **base, "agent": "it_request"}, request[:100],
                               f"{request}\n\nNot done by Tobi: {why}.", category, "P3")
         return {**base, "agent": "it_request", "outcome": "escalated", "ticket": ticket, "error": why}
+    if app_task:
+        audit.log_event(task_id, "route", agent="computer_use", detail=app_task)
+        return {**base, "agent": "computer_use", "cu_choice": app_task}
     if state.get("mode") == "autopilot":
         _emit("autopilot", "Autopilot mode: working it out step by step")
         return {**base, "agent": "autopilot"}
@@ -394,6 +405,59 @@ def _status_text(out: dict) -> str:
     return text
 
 
+def _desktop_app(state: State, choice: dict) -> dict:
+    key = choice["app"]
+    label = COMPUTER_USE._APP_NAMES.get(key, key.title())
+    lookup = choice["task"] == "lookup_app"
+    runner = _runner(state, "software" if lookup else "computer_use")
+    tool = "find_installed_software" if lookup else "check_desktop_app"
+    args = {"search": key} if lookup else {"name": key}
+    result = _run(runner, tool, args, label=f"Checking for {label} on this computer")
+    base = {"diagnostics": {tool: result}, "tool_calls": runner.calls_made}
+
+    def answer(text, options=None):
+        return {**base, "outcome": "chat", "question": text, "choices": options or []}
+
+    if not result.get("ok"):
+        return answer(f"I couldn't check {label} in this Windows session. Please try again.")
+    if lookup:
+        if result.get("matches"):
+            return answer(f"I found a program matching {label}, but it isn't on my approved app list.",
+                          [choices.ticket(f"Help me open {label}")])
+        return answer(f"I couldn't find {label} in the installed programs I can check. "
+                      "Is it listed under another name, or did you mean a website?",
+                      [choices.send("Search the web", f"Search the web for {key}")])
+
+    count = result["windows"]
+    available = result.get("available")
+    if choice["task"] == "app_status":
+        if count:
+            minimized = result.get("minimized", 0)
+            detail = f" {minimized} of them are minimized." if minimized else ""
+            if minimized == 1:
+                detail = " It's minimized." if count == 1 else " One is minimized."
+            message = f"I found {count} open {label} window{'s' if count != 1 else ''} in this session.{detail}"
+            if choice.get("retry") and not policy.is_read_only():
+                plan = COMPUTER_USE.plan_close_app({"name": key, "what": "app"})
+                if plan["fix"]:
+                    plan["diagnosis"] = message + " I can try closing it again."
+                    return {**base, "proposal": plan}
+            return answer(message, [] if policy.is_read_only() else [choices.send(f"Close {label}", f"Close {label}")])
+        if choice.get("retry"):
+            return answer(f"I checked again, including minimized windows. I can't see a {label} window in this "
+                          "Windows session. Is it on your local desktop or inside the remote desktop?",
+                          [choices.send("Check again", f"Is {label} open?")])
+        if available is not False:
+            found = f"{label} is installed. " if available else ""
+            return answer(found + f"I don't see an open {label} window in this session. I haven't tried starting it.",
+                          [choices.send(f"Open {label}", f"Open {label}")] if available and not policy.is_read_only() else [])
+    if available is False:
+        detail = f"I can see {label} open, but " if count else ""
+        return answer(detail + f"I couldn't locate the approved {label} program on this computer.",
+                      [choices.ticket(f"Help me locate {label}")])
+    return {**base, "proposal": COMPUTER_USE.plan_open_app(key)}
+
+
 def _diagnose_computer_use(state: State) -> dict:
     _emit("computer_use", "Working out which task this is")
     choice = state.get("cu_choice") or COMPUTER_USE.pick_task(state["request"])
@@ -404,15 +468,18 @@ def _diagnose_computer_use(state: State) -> dict:
                 "write text you put in quotes into Notepad and save it, write a system health note in Notepad, "
                 "or download the latest report from the test portal. Tell me which one you want, for example "
                 "\"open youtube.com in Chrome\" or \"install 7-Zip\". For anything else, tell me what the problem is."}
+    if choice["task"] in ("app_status", "lookup_app"):
+        return _desktop_app(state, choice)
     if policy.is_read_only():
         return {"outcome": "refused", "error": "Read-only mode is on, so no changes can be made."}
     try:
         if choice["task"] == "open_website":
             return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_website(choice)}
         if choice["task"] == "open_app":
-            return {"diagnostics": {}, "proposal": COMPUTER_USE.plan_open_app(choice["app"])}
-        if choice["task"] == "close_app":
-            proposal = COMPUTER_USE.plan_close_app(choice)
+            return _desktop_app(state, choice)
+        if choice["task"] in ("close_app", "close_apps"):
+            proposal = (COMPUTER_USE.plan_close_apps(choice["names"]) if choice["task"] == "close_apps"
+                        else COMPUTER_USE.plan_close_app(choice))
             return {"diagnostics": {}, "proposal": proposal, **({} if proposal["fix"] else {"outcome": "no_action"})}
         if choice["task"] == "write_note":
             if choice.get("compose"):            # the user described the content: write it first, show it, then save
@@ -521,7 +588,7 @@ def execute_node(state: State) -> dict:
     runner = _runner(state)
     results = []
     before = None
-    if any(s.get("tool") in _OPENERS for s in state["proposal"]["steps"]):
+    if _guide_spec(state["proposal"]) and any(s.get("tool") in _OPENERS for s in state["proposal"]["steps"]):
         from tools import screen
         before = screen.snapshot()         # so the guide finds the window that opens, whatever it is called
     for step in state["proposal"]["steps"]:
@@ -532,8 +599,8 @@ def execute_node(state: State) -> dict:
         except PolicyError as e:
             result = {"ok": False, "error": str(e)}
         results.append(result)
-        if result.get("ok") is False:
-            break  # stop the plan at the first failed step
+        if result.get("ok") is False and not state["proposal"].get("independent_closes"):
+            break  # dependent steps must stop at the first failure
     return {"fix_results": results, "tool_calls": runner.calls_made, **({"window_before": before} if before else {})}
 
 
@@ -551,6 +618,9 @@ def verify_node(state: State) -> dict:
     except PolicyError as e:
         v = {"comparison": [], "fixed": False, "note": f"Could not verify: {e}"}
     # A fix whose step failed is never reported as fixed, whatever the re-check shows.
+    if proposal.get("independent_closes") and proposal.get("missing"):
+        v["fixed"] = False
+        v["note"] = "I couldn't verify every requested app."
     if any(r.get("ok") is False for r in state.get("fix_results", [])):
         v["fixed"] = False
         v["note"] = "The fix did not complete, so the problem is not confirmed as solved."
@@ -598,7 +668,7 @@ def report_node(state: State) -> dict:
     proposal = state.get("proposal") or {}
     ticket = state.get("ticket")
     parts = []
-    options, shown = [], ""
+    options, shown = state.get("choices") or [], ""
     if outcome == "escalated" and not proposal:
         parts.append(f"I can't do this myself. {state.get('error')}.")
         parts.append(_ticket_line(ticket))
@@ -628,7 +698,18 @@ def report_node(state: State) -> dict:
         elif outcome in ("fixed", "done", "not_fixed"):
             # the diagnosis was already on the approval card: now just say what happened, like a person would
             failed = [r for r in state.get("fix_results", []) if r.get("ok") is False]
-            if outcome in ("fixed", "done"):
+            if proposal.get("independent_closes"):
+                for step, result in zip(proposal["steps"], state.get("fix_results", [])):
+                    label = step["label"][6:]
+                    parts.append(f"Closed {label}." if result.get("ok") else
+                                 f"{label} — {result.get('error') or 'I could not confirm it closed.'}")
+                parts.extend(proposal["missing"])
+                options = [choices.send(step["label"] + " again", step["label"])
+                           for step, result in zip(proposal["steps"], state.get("fix_results", []))
+                           if not result.get("ok")]
+                options.extend(choices.send(f"Check {label}", f"Is {label} open?") for label in proposal["unseen"])
+                options = options[:4]
+            elif outcome in ("fixed", "done"):
                 parts.append(voice.done(proposal.get("summary", ""), state.get("verify_note", "")))
                 if _guide_spec(proposal):
                     parts.append("I'll stay with you on this page and tell you each next step as you go. "

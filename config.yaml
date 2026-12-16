@@ -155,6 +155,7 @@ desktop:
     onenote: onenote.exe
     teams: ms-teams.exe
     vscode: code.exe
+    kiro: Kiro.exe
     vs code: code.exe
     visual studio code: code.exe
     snipping tool: snippingtool.exe

@@ -115,7 +115,7 @@ def auto_spec(proposal: dict) -> dict | None:
                     "hosts": None if search else [host, *SIGN_IN_HOSTS]}
         if tool == "open_application":
             name = str(args.get("name") or "")
-            if name.lower() in ("notepad", "notepad++"):
+            if name.lower() in ("notepad", "notepad++", "kiro", "vs code", "vscode", "visual studio code"):
                 return None                                   # a document: its text is never read
             from agent.specialists import ComputerUse
             label = ComputerUse._APP_NAMES.get(name.lower(), name.title())

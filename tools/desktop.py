@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from appconfig import cfg
-from tools.registry import R1, Param, tool
+from tools.registry import R0, R1, Param, tool
 from tools.urlsafe import clean_url  # noqa: F401  (re-exported: other modules import it from here)
 
 
@@ -26,6 +26,15 @@ from tools.urlsafe import clean_url  # noqa: F401  (re-exported: other modules i
 def resolve_exe(command: str) -> str | None:
     """Full path of an executable: PATH first, then the Windows "App Paths" registry (where Chrome, Word, ...
     register themselves)."""
+    if command.casefold() == "kiro.exe":
+        # Only launch the configured binary in an installation directory. Never run shortcut arguments.
+        for base, suffix in (("LOCALAPPDATA", "Programs/Kiro"), ("ProgramFiles", "Kiro"),
+                             ("ProgramFiles(x86)", "Kiro")):
+            if os.environ.get(base):
+                path = Path(os.environ[base]) / suffix / "Kiro.exe"
+                if path.is_file() and path.resolve() == path.absolute():
+                    return str(path)
+        return None
     found = shutil.which(command)
     if found:
         return found
@@ -172,39 +181,44 @@ def _find_window(window: str, timeout: float = 10.0):
         time.sleep(0.3)
 
 
+@tool("computer_use", R0, "Check for an approved desktop app and its windows in this session.",
+      params=(Param("name", "str", "Approved app name", max_len=60),))
+def check_desktop_app(name: str) -> dict:
+    from tools import windows
+    key = name.lower().strip()
+    target = (cfg("desktop", "allowed_apps", default={}) or {}).get(key)
+    if not target and not windows.known_app(key):
+        return {"ok": False, "error": "I don't recognize that desktop app."}
+    wins = windows.find(key)
+    available = bool(resolve_exe(target)) if target and not target.endswith(":") else None
+    return {"ok": True, "available": available, "windows": len(wins),
+            "minimized": sum(bool(w.get("minimized")) for w in wins)}
+
+
 @tool("computer_use", R1, "Open an app from the allowed app list.", params=(Param("name"),))
 def open_application(name: str) -> dict:
     apps = cfg("desktop", "allowed_apps", default={}) or {}
     key = str(name).lower().strip()
     if key not in apps:
         return {"ok": False, "error": f"'{name}' is not on the allowed app list", "allowed": sorted(apps)}
-    before = {w.handle for w in _top_windows()}
-    before_all = {h for h, _ in _visible_windows()}
+    from tools import windows
+    before = {w["hwnd"] for w in windows.find(key)}
     launched = _launch(apps[key])
     if launched is not True:
         return {"ok": False, "error": launched}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        time.sleep(0.5)
-        new = [w for w in _top_windows() if w.handle not in before]
-        if new:
-            win = new[0]
-            _opened[key] = win.handle
-            return {"ok": True, "app": key, "window": win.window_text()}
-        admin = [(h, t) for h, t in _visible_windows() if h not in before_all and key in t.lower()]
-        if admin:
-            _opened[key] = admin[0][0]
-            return {"ok": True, "app": key, "window": admin[0][1]}
-    # Some apps reuse an existing window (for example a new tab). Report what is there.
-    existing = [w.window_text() for w in _top_windows() if key in w.window_text().lower()]
-    if existing:
-        return {"ok": True, "app": key, "window": existing[0], "note": "reused an existing window"}
-    # Apps that run as administrator (Task Manager) are hidden from UI Automation; the plain window list still has them.
-    for handle, title in _visible_windows():
-        if key in title.lower():
-            _opened[key] = handle
-            return {"ok": True, "app": key, "window": title}
-    return {"ok": False, "error": f"{key} was started but no window appeared within 10 seconds"}
+        time.sleep(0.4)
+        matches = windows.find(key)
+        if matches:
+            win = next((w for w in matches if w["hwnd"] not in before), matches[0])
+            if win.get("minimized"):
+                # A reused window may still be on the taskbar. Confirm restoration on the next poll.
+                windows.restore(win)
+                continue
+            _opened[key] = win["hwnd"]
+            return {"ok": True, "app": key, "window": win["title"], "reused": win["hwnd"] in before}
+    return {"ok": False, "error": f"I tried to start {key}, but couldn't confirm a visible window within 10 seconds."}
 
 
 @tool("computer_use", R1, "Click a named button or menu item.",
