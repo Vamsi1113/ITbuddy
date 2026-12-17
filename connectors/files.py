@@ -10,6 +10,7 @@ config.yaml `connectors.files.folders`.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import shutil
 import subprocess
@@ -119,7 +120,13 @@ def list_folder(path: str) -> dict:
                          "modified": time.strftime("%Y-%m-%d", time.localtime(st.st_mtime))})
         except OSError:
             continue
-    return {"ok": True, "folder": str(folder), "items": rows}
+    result = {"ok": True, "folder": str(folder), "items": rows}
+    limit = int(cfg("limits", "max_tool_output_chars", default=1500))
+    # Keep complete entries instead of having the runner cut the JSON in mid-name.
+    while rows and len(json.dumps(result)) > limit:
+        result["more"] = True
+        rows.pop()
+    return result
 
 
 @tool("files", R0, "Find files by name pattern (for example *.pdf or report*) inside an allowed folder.",
