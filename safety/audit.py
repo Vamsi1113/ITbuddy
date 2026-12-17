@@ -7,6 +7,7 @@ import threading
 from datetime import datetime, timezone
 
 from appconfig import data_path
+from safety.redact import redact
 
 _lock = threading.Lock()
 
@@ -48,8 +49,8 @@ def _dump(value) -> str | None:
     if value is None:
         return None
     if isinstance(value, str):
-        return value
-    return json.dumps(value, default=str)[:4000]
+        return redact(value)[0]
+    return redact(json.dumps(value, default=str, ensure_ascii=False))[0][:4000]
 
 
 def log_event(task_id: str, event: str, *, agent=None, tool=None, args=None,
@@ -66,7 +67,7 @@ def start_task(task_id: str, request: str, db_path=None) -> None:
     with _lock, _connect(db_path) as conn:
         conn.execute(
             "INSERT OR IGNORE INTO tasks (task_id, started, request, outcome) VALUES (?, ?, ?, 'running')",
-            (task_id, _now(), request),
+            (task_id, _now(), redact(request)[0]),
         )
     log_event(task_id, "request", detail=request, db_path=db_path)
 
@@ -75,7 +76,7 @@ def finish_task(task_id: str, agent: str | None, outcome: str, summary: str, db_
     with _lock, _connect(db_path) as conn:
         conn.execute(
             "UPDATE tasks SET finished = ?, agent = ?, outcome = ?, summary = ? WHERE task_id = ?",
-            (_now(), agent, outcome, summary[:2000], task_id),
+            (_now(), agent, outcome, redact(summary)[0][:2000], task_id),
         )
 
 

@@ -361,14 +361,15 @@ def parse_ticket_resolution(ticket: dict) -> Chunk | None:
     body, pii_found = _mask_pii(body)
     entities = _extract_entities(body)
     cid = _chunk_id(f"ticket_{ticket['ref']}", ticket["ref"], 0)
-    prefix = f"[Doc: Resolved Ticket — {ticket['ref']} — ticket]\nsection: {ticket['title']}\n"
+    title = _mask_pii(ticket["title"])[0]
+    prefix = f"[Doc: Resolved Ticket — {ticket['ref']} — ticket]\nsection: {title}\n"
 
     return Chunk(
         chunk_id=cid,
         doc_id=f"ticket_{ticket['ref']}",
         source_system="ticket",
         url=f"ticket:{ticket['ref']}",
-        title=ticket["title"],
+        title=title,
         section_path=ticket["ref"],
         doc_type="ticket",
         audience="L1",
@@ -500,19 +501,20 @@ def ingest_ticket(ticket: dict) -> bool:
 def ingest_resolved_tickets(limit: int = 500) -> int:
     """
     Learn from the service desk: index resolved/closed tickets from the ticket store (§11).
-    Maps the ticket table (summary + work_notes) onto parse_ticket_resolution's fields;
+    Only explicitly shared local resolutions are eligible. Never ingest diagnostics or user comments.
     parse_ticket_resolution masks personal data before anything is indexed.
     """
     from tools.tickets import all_tickets, ticket_ref
     count = 0
     for row in all_tickets(limit):
-        if row.get("status") not in ("resolved", "closed"):
+        if (row.get("status") not in ("resolved", "closed") or not row.get("reuse_fix")
+                or row.get("external_system") or not row.get("resolution")):
             continue
         if ingest_ticket({
             "ref": ticket_ref(row["id"]),
             "title": row.get("title", ""),
-            "description": row.get("summary") or row.get("title", ""),
-            "resolution": row.get("work_notes") or "",
+            "description": row.get("title", ""),
+            "resolution": row["resolution"],
             "category": row.get("category", "incident"),
             "priority": row.get("priority", "P3"),
         }):

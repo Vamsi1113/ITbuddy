@@ -16,10 +16,12 @@ what Tobi understood. User text is redacted before it is stored, exactly like th
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
 import time
+from uuid import uuid4
 from pathlib import Path
 
 from appconfig import ROOT, cfg
@@ -63,8 +65,7 @@ class Conversation:
         text = (text or "").strip()
         if not text:
             return
-        if role == "user":
-            text, _ = redact(text)
+        text, _ = redact(text)
         with self._lock:
             self._turns.append({"role": role, "text": _shorten(text, TURN_CHARS), "at": round(time.time())})
             due = len(self._turns) > self._max
@@ -99,11 +100,8 @@ class Conversation:
         with self._lock:
             self._turns.clear()
             self._summary = ""
-        if self._path:
-            try:
-                self._path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if self._path:
+                self._file_operation(lambda: self._path.unlink(missing_ok=True))
 
     # ------------------------------------------------------------------ compaction
     def _compact_now(self) -> None:
@@ -123,26 +121,48 @@ class Conversation:
                 n = 0
                 while n < len(old) and n < len(self._turns) and self._turns[n] is old[n]:
                     n += 1
+                if n != len(old):  # The chat was cleared while the summary was being prepared.
+                    return
                 del self._turns[:n]
-                self._summary = _shorten(new, SUMMARY_CHARS)
+                self._summary = _shorten(redact(new)[0], SUMMARY_CHARS)
         finally:
             with self._lock:
                 self._compacting = False
             self._save()
 
     # ------------------------------------------------------------------ storage
+    @staticmethod
+    def _file_operation(operation):
+        # A Windows indexer or virus scanner can briefly hold either file without delete sharing.
+        for delay in (0, .025, .075, .15):
+            if delay:
+                time.sleep(delay)
+            try:
+                operation()
+                return True
+            except PermissionError:
+                continue
+            except OSError:
+                break
+        logging.getLogger(__name__).warning("Could not update the local conversation file")
+        return False
+
     def _save(self) -> None:
         if not self._path:
             return
+        # Keep the snapshot and replace together, including when background compaction finishes.
         with self._lock:
+            if not self._turns and not self._summary:
+                return
             data = {"saved_at": time.time(), "summary": self._summary, "turns": list(self._turns)}
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, self._path)
-        except OSError:
-            pass                                    # memory on disk is a convenience: never break the chat
+            tmp = self._path.with_suffix(f".{uuid4().hex}.tmp")
+
+            def write():
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+            if not self._file_operation(write) or not self._file_operation(lambda: os.replace(tmp, self._path)):
+                self._file_operation(lambda: tmp.unlink(missing_ok=True))
 
     def _load(self) -> None:
         if not self._path or not self._path.is_file():

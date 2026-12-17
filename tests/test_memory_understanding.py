@@ -84,6 +84,38 @@ def test_the_chat_is_saved_and_loaded_back(tmp_path):
     assert not path.exists() and memory.Conversation(path=path).turns() == []
 
 
+def test_chat_save_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
+    path = tmp_path / "chat.json"
+    conv = memory.Conversation(path=path)
+    conv.add("user", "I need help")
+    replace = memory.os.replace
+    attempts = []
+
+    def locked_once(source, target):
+        attempts.append(target)
+        if len(attempts) == 1:
+            raise PermissionError("file in use")
+        return replace(source, target)
+
+    monkeypatch.setattr(memory.os, "replace", locked_once)
+    conv.add("assistant", "I can help. password=SensitiveTest123")
+    assert len(attempts) >= 2 and not list(tmp_path.glob("*.tmp"))
+    assert "SensitiveTest123" not in path.read_text(encoding="utf-8")
+    assert memory.Conversation(path=path).turns() == conv.turns()
+
+
+def test_clear_during_compaction_does_not_bring_back_the_old_chat(tmp_path):
+    path = tmp_path / "chat.json"
+
+    def summary(previous, turns):
+        conv.clear()
+        return "old conversation"
+
+    conv = memory.Conversation(max_turns=2, path=path, compact=True, summarizer=summary, background=False)
+    _fill(conv, 3)
+    assert conv.turns() == [] and not path.exists()
+
+
 def test_an_old_saved_chat_is_not_loaded(tmp_path):
     path = tmp_path / "chat.json"
     path.write_text(json.dumps({"saved_at": time.time() - 3 * 86400, "summary": "old",

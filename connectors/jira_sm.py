@@ -93,18 +93,11 @@ class JiraServiceManagement:
             text += "\n\n----\nRaised by the Tobi IT assistant. What it found:\n" + itsm.safe_text(work_notes, 4000)
         body = {"serviceDeskId": _desk_id(), "requestTypeId": _request_type_id(),
                 "requestFieldValues": {"summary": itsm.safe_text(title, 250), "description": text}}
-        if requester and requester.lower() != os.environ.get("JIRA_EMAIL", "").lower():
-            body["raiseOnBehalfOf"] = requester
-        try:
-            j = _api("POST", "/rest/servicedeskapi/request", json=body)
-        except itsm.ItsmError:
-            if "raiseOnBehalfOf" not in body:
-                raise
-            body.pop("raiseOnBehalfOf")                     # that person is not a customer of the desk: raise it as us
-            j = _api("POST", "/rest/servicedeskapi/request", json=body)
+        self._personal_account(requester)
+        j = _api("POST", "/rest/servicedeskapi/request", json=body)
         key = j.get("issueKey")
         if not key:
-            raise itsm.ItsmError("Jira did not return a request key")
+            raise itsm.DeliveryUnknown("Jira did not return a request key")
         try:                                                # priority is not on every request form: set it on the issue
             _api("PUT", f"/rest/api/3/issue/{key}", json={"fields": {"priority": {"name": _PRIORITY.get(priority, "Medium")}}})
         except itsm.ItsmError:
@@ -113,8 +106,7 @@ class JiraServiceManagement:
                 "status": ((j.get("currentStatus") or {}).get("status")) or "Open", "priority": _PRIORITY.get(priority, "")}
 
     def get(self, ref: str) -> dict:
-        key = ref.strip().upper()
-        j = _api("GET", f"/rest/servicedeskapi/request/{key}", params={"expand": "requestType"})
+        key, j = self._owned_request(ref)
         fields = {f.get("fieldId"): f.get("value") for f in j.get("requestFieldValues") or []}
         status = ((j.get("currentStatus") or {}).get("status")) or ""
         comments = _api("GET", f"/rest/servicedeskapi/request/{key}/comment",
@@ -123,25 +115,67 @@ class JiraServiceManagement:
         return {"ref": key, "title": str(fields.get("summary") or ""), "status": status, "priority": "",
                 "updated": ((j.get("currentStatus") or {}).get("statusDate") or {}).get("iso8601", ""),
                 "url": (j.get("_links") or {}).get("web") or f"https://{_site()}/browse/{key}",
-                "resolved": status.lower() in _RESOLVED, "comments": [
+                "resolved": self._finished(j), "comments": [
                     {"by": (c.get("author") or {}).get("displayName") or "IT", "at": (c.get("created") or {}).get("iso8601", ""),
                      "text": str(c.get("body") or ""), "mine": (c.get("author") or {}).get("accountId") == me}
-                    for c in comments]}
+                    for c in comments if c.get("public", True)]}
 
     def comment(self, ref: str, text: str) -> dict:
-        _api("POST", f"/rest/servicedeskapi/request/{ref.strip().upper()}/comment",
+        key, _ = self._owned_request(ref)
+        _api("POST", f"/rest/servicedeskapi/request/{key}/comment",
              json={"body": itsm.safe_text(text, 3000), "public": True})
         return {"ok": True}
 
-    def list_open(self) -> list[dict]:
-        rows = _api("GET", "/rest/servicedeskapi/request", params={
-            "requestOwnership": "OWNED_REQUESTS", "requestStatus": "OPEN_REQUESTS", "limit": 10}).get("values") or []
+    @staticmethod
+    def _personal_account(requester=""):
+        email = (requester or itsm.requester_email()).strip().casefold()
+        if email and email != os.environ.get("JIRA_EMAIL", "").strip().casefold():
+            raise itsm.ItsmError("Jira requires the requester's own account. Check JIRA_EMAIL and TICKET_REQUESTER_EMAIL.")
+
+    def _owned_request(self, ref):
+        self._personal_account()
+        if not self.owns(ref):
+            raise itsm.ItsmError("Invalid Jira reference.")
+        key = ref.strip().upper()
+        row = _api("GET", f"/rest/servicedeskapi/request/{key}", params={"expand": "requestType"})
+        me = _account()
+        if not me or (row.get("reporter") or {}).get("accountId") != me or row.get("issueKey") != key:
+            raise itsm.ItsmError("Could not confirm you own this request.")
+        return key, row
+
+    @staticmethod
+    def _finished(row):
+        status = row.get("currentStatus") or {}
+        return (str(status.get("status") or "").lower() in _RESOLVED
+                or str(status.get("statusCategory") or "").upper() == "DONE")
+
+    def list_history(self, limit=250, *, open_only=False) -> list[dict]:
+        self._personal_account()
         out = []
-        for r in rows:
-            fields = {f.get("fieldId"): f.get("value") for f in r.get("requestFieldValues") or []}
-            out.append({"ref": r.get("issueKey"), "title": str(fields.get("summary") or ""), "priority": "",
-                        "status": (r.get("currentStatus") or {}).get("status", ""), "url": (r.get("_links") or {}).get("web", "")})
-        return out
+        while len(out) < limit:
+            params = {"requestOwnership": "OWNED_REQUESTS", "start": len(out), "limit": min(50, limit - len(out)),
+                      "requestStatus": "OPEN_REQUESTS" if open_only else "ALL_REQUESTS"}
+            page = _api("GET", "/rest/servicedeskapi/request", params=params)
+            rows = page.get("values")
+            if not isinstance(rows, list):
+                raise itsm.ItsmError("Invalid Jira response.")
+            for r in rows:
+                fields = {f.get("fieldId"): f.get("value") for f in r.get("requestFieldValues") or []}
+                status = r.get("currentStatus") or {}
+                key = r.get("issueKey")
+                if not self.owns(key):
+                    raise itsm.ItsmError("Invalid Jira reference.")
+                out.append({"ref": key, "title": str(fields.get("summary") or ""), "priority": "",
+                            "created": (r.get("createdDate") or {}).get("iso8601", ""),
+                            "updated": (status.get("statusDate") or {}).get("iso8601", ""),
+                            "status": status.get("status", ""), "resolved": self._finished(r),
+                            "url": f"https://{_site()}/browse/{key}"})
+            if not rows or page.get("isLastPage", not (page.get("_links") or {}).get("next")):
+                break
+        return out[:limit]
+
+    def list_open(self) -> list[dict]:
+        return self.list_history(10, open_only=True)
 
 
 PROVIDER = JiraServiceManagement()

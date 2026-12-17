@@ -237,6 +237,9 @@ def test_search_read_upload_and_share(drive, monkeypatch, tmp_path):
     assert kind == "multipart" and ctype.startswith("multipart/related") and b"%PDF-1.4 tiny" in body
     shared = gdrive.gdrive_share(1, "colleague@example.com")
     assert shared["ok"] and drive.permissions[-1][1] == {"type": "user", "role": "reader", "emailAddress": "colleague@example.com"}
+    monkeypatch.delenv("GOOGLE_DRIVE_DOMAIN", raising=False)
+    assert not gdrive.gdrive_share(1)["ok"]
+    monkeypatch.setattr(gdrive, "_settings", lambda: {"link_scope": "anyone"})
     link = gdrive.gdrive_share(1)
     assert drive.permissions[-1][1] == {"type": "anyone", "role": "reader", "allowFileDiscovery": False}
     assert link["shared_with"] == "anyone with the link (view only)"

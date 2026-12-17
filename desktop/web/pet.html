@@ -3,7 +3,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   * { margin: 0; box-sizing: border-box; }
-  /* Match the outline where the Windows clipping region trails the moving mesh. */
+  /* Keep the antialiased edge the same shade as the outline. */
   html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0e1a; user-select: none; -webkit-user-select: none; cursor: pointer; }
   canvas { display: block; width: 100%; height: 100%; }
 </style></head>
@@ -12,7 +12,7 @@
 <script src="vendor/three.min.js"></script>
 <script>
 /* Tobi as a 3D character built from the logo: blue rounded head, orange hat, big eyes, shades and a wide grin.
-   It idles (bobs, blinks, looks at the mouse), talks while the agent is working, and shows a red bulb when an
+   It blinks, looks at the mouse, talks while the agent is working, and shows a red bulb when an
    answer is waiting. The window is clipped to the character's silhouette (see sendShape), so there is no frame. */
 (() => {
   const canvas = document.getElementById('c');
@@ -85,41 +85,40 @@
   bulb.position.set(0.78, 0.82, 0.55); bulb.visible = false; rig.add(bulb);
 
   // ---------------------------------------------------------------- behaviour
-  const S = { open: false, unread: false, talking: false, look: [0, 0], hop: 0, nextBlink: 2, blink: 0 };
-  window.setPet = (open, unread, talking) => { S.open = !!open; S.unread = !!unread; S.talking = !!talking; bulb.visible = S.unread; };
+  const S = { open: false, unread: false, talking: false, look: [0, 0], nextBlink: 2, blink: 0 };
+  window.setPet = (open, unread, talking) => { S.open = !!open; S.unread = !!unread; S.talking = !!talking; if (bulb.visible !== S.unread) { bulb.visible = S.unread; shapeDirty = true; } };
   document.addEventListener('mousemove', (e) => { S.look = [(e.clientX / innerWidth - 0.5) * 2, (e.clientY / innerHeight - 0.5) * 2]; });
   document.addEventListener('mouseleave', () => { S.look = [0, 0]; });
-  document.addEventListener('click', () => { S.hop = 1; const api = window.pywebview && window.pywebview.api; api && api.toggle_chat(); });
+  document.addEventListener('click', () => { const api = window.pywebview && window.pywebview.api; api && api.toggle_chat(); });
 
-  const clock = new THREE.Clock(); let frame = 0, lastKey = '';
+  const clock = new THREE.Clock(); let shapeDirty = true;
   const lerp = (a, b, t) => a + (b - a) * t;
   function tick() {
-    const t = clock.getElapsedTime(); frame++;
-    const talk = S.talking ? 1 : 0;
-    rig.position.y = Math.sin(t * 2) * 0.045 + (S.hop > 0 ? Math.sin(S.hop * Math.PI) * 0.18 : 0);
-    S.hop = Math.max(0, S.hop - 0.05);
-    const ty = S.look[0] * 0.55 + Math.sin(t * 0.9) * 0.12, tx = S.look[1] * 0.3 + (talk ? Math.sin(t * 6) * 0.06 : 0);
-    head.rotation.y = lerp(head.rotation.y, ty, 0.12); head.rotation.x = lerp(head.rotation.x, tx, 0.12);
-    head.rotation.z = lerp(head.rotation.z, Math.sin(t * 1.3) * 0.04 + (talk ? Math.sin(t * 4.5) * 0.05 : 0), 0.1);
-    hat.rotation.z = 0.42 + Math.sin(t * 2.2) * 0.03;
+    const t = clock.getElapsedTime();
+    const talk = S.talking;
+    // Keep the silhouette still. Windows moves the whole pet, including its outline.
+    for (const eye of eyes) {
+      const p = eye.userData.pupil.position;
+      p.x = lerp(p.x, 0.025 + S.look[0] * 0.04, 0.12);
+      p.y = lerp(p.y, -0.07 - S.look[1] * 0.04, 0.12);
+    }
     // mouth: wide grin at rest, jaw flaps while talking
     const open = talk ? 0.2 + 0.55 * Math.abs(Math.sin(t * 13) * (0.6 + 0.4 * Math.sin(t * 4.7))) : 0.2 + 0.03 * Math.sin(t * 2);
-    jaw.scale.set(0.51, 0.2 + 0.5 * open, 1);
+    jaw.scale.set(0.51, Math.min(0.34, 0.2 + 0.5 * open), 1);
     teeth.visible = open < 0.6;
     // blink
     S.nextBlink -= 1 / 60; if (S.nextBlink < 0) { S.blink = 1; S.nextBlink = 2.5 + Math.random() * 3; }
     S.blink = Math.max(0, S.blink - 0.12);
     const lid = 1 - Math.sin(S.blink * Math.PI) * 0.9;
     eyes.forEach((e) => { e.userData.ball.scale.y = 0.24 * lid; e.userData.pupil.scale.y = 0.115 * lid; });
-    if (bulb.visible) bulb.scale.setScalar(1 + Math.sin(t * 7) * 0.12);
     renderer.render(scene, camera);
-    if (frame % 4 === 0) sendShape();
+    if (shapeDirty) sendShape();
     requestAnimationFrame(tick);
   }
 
-  // The window is clipped to what the character covers: read the picture's alpha on a coarse grid and send the covered
+  // The window is clipped to what the character covers: read the picture's alpha at canvas resolution and send the covered
   // runs to Python, which turns them into the window region. This is what removes the frame/background.
-  const G = 56, grid = document.createElement('canvas'); grid.width = grid.height = G;
+  const G = canvas.width, grid = document.createElement('canvas'); grid.width = grid.height = G;
   const gctx = grid.getContext('2d', { willReadFrequently: true });
   function sendShape() {
     const api = window.pywebview && window.pywebview.api; if (!api || !api.set_shape) return;
@@ -133,10 +132,11 @@
         if (x > s) runs.push(y, s, x);
       }
     }
-    const key = runs.join(','); if (key === lastKey) return; lastKey = key;
+    if (!runs.length) return;
+    shapeDirty = false;
     api.set_shape(runs, G);
   }
-  window.addEventListener('pywebviewready', () => { lastKey = ''; });
+  window.addEventListener('resize', () => { shapeDirty = true; });
   tick();
 })();
 </script></body></html>

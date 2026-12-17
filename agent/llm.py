@@ -1,10 +1,11 @@
-"""Model access from config: NVIDIA-hosted Nemotron/Kimi (OpenAI-compatible API) or local Ollama,
-plus a JSON helper with the malformed-output retry (FR-19).
+"""Model access from config: NVIDIA-hosted Nemotron/Kimi (OpenAI-compatible API), Amazon Bedrock (Converse API,
+Claude and the other Bedrock models) or local Ollama, plus a JSON helper with the malformed-output retry (FR-19).
 
-Provider choice is `model.provider` in config.yaml ("nvidia" or "ollama"). With the NVIDIA provider the key
-is read from the environment variable named in `model.nvidia.api_key_env` (put it in .env, never in code).
+Provider choice is `model.provider` in config.yaml ("nvidia", "bedrock" or "ollama"). With the NVIDIA provider the
+key is read from the environment variable named in `model.nvidia.api_key_env`; with Bedrock, boto3 reads
+AWS_BEARER_TOKEN_BEDROCK (or the usual AWS keys). Put them in .env, never in code.
 Everything sent to the cloud first goes through safety.redact, so passwords, tokens and keys never leave.
-If the cloud is unreachable and `model.nvidia.fallback_to_ollama` is true, the local model answers instead.
+If the cloud is unreachable and `model.<provider>.fallback_to_ollama` is true, the local model answers instead.
 """
 from __future__ import annotations
 
@@ -112,33 +113,172 @@ class NvidiaChat:
         raise ModelError(last)
 
 
-@lru_cache(maxsize=1)
-def get_cloud() -> NvidiaChat:
-    return NvidiaChat()
+# ---------------------------------------------------------------------------
+# Cloud model (Amazon Bedrock, Converse API)
+# ---------------------------------------------------------------------------
+# Bedrock errors worth waiting for and trying again; anything else moves on to the next model.
+_BEDROCK_BUSY = {"ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException",
+                 "InternalServerException", "ModelTimeoutException", "TooManyRequestsException"}
+
+
+class BedrockChat:
+    """The same interface as NvidiaChat, for Amazon Bedrock: .invoke(messages) -> object with .content.
+
+    Sign-in, in the order boto3 looks for it: AWS_BEARER_TOKEN_BEDROCK (a Bedrock API key, the simplest),
+    or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, or an AWS CLI profile (AWS_PROFILE). Put them in .env.
+    The Converse API is the same for every Bedrock model, so any model id from the console works in config.yaml."""
+
+    def __init__(self) -> None:
+        self.region = (os.environ.get("AWS_REGION") or cfg("model", "bedrock", "region", default="us-east-1")).strip()
+        self.models = [m for m in [cfg("model", "bedrock", "name"), cfg("model", "bedrock", "fallback_name")] if m]
+        self.max_tokens = int(cfg("model", "bedrock", "max_tokens", default=4096))
+        self.temperature = cfg("model", "bedrock", "temperature", default=0)
+        self.timeout = int(cfg("model", "request_timeout_seconds", default=180))
+        self.last_model = ""
+        self._client = None
+
+    def client(self):
+        if self._client is None:
+            try:
+                import boto3
+                from botocore.config import Config
+            except ImportError as e:
+                raise ModelError("Amazon Bedrock needs boto3: run .venv\\Scripts\\pip install \"boto3>=1.39\"") from e
+            self._client = boto3.client("bedrock-runtime", region_name=self.region, config=Config(
+                read_timeout=self.timeout, connect_timeout=15, retries={"max_attempts": 1}))
+        return self._client
+
+    @staticmethod
+    def _to_converse(messages) -> tuple[list[dict], list[dict]]:
+        """LangChain messages -> (system blocks, alternating user/assistant messages). Secrets are removed first."""
+        system, out = [], []
+        for m in messages:
+            text, _ = redact(str(m.content))            # secrets never leave this machine
+            if m.type == "system":
+                system.append({"text": text})
+                continue
+            role = "assistant" if m.type == "ai" else "user"
+            if out and out[-1]["role"] == role:           # Bedrock wants user and assistant turns to alternate
+                out[-1]["content"].append({"text": text})
+            else:
+                out.append({"role": role, "content": [{"text": text}]})
+        return system, out
+
+    def converse(self, system: list[dict], msgs: list[dict], model: str | None = None,
+                 max_tokens: int | None = None, timeout_hint: str = ""):
+        """One Converse call, trying `model` first and then the configured models. Returns .content (the text)."""
+        try:
+            from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
+        except ImportError as e:
+            raise ModelError("Amazon Bedrock needs boto3: run .venv\\Scripts\\pip install \"boto3>=1.39\"") from e
+        settings = {"maxTokens": int(max_tokens or self.max_tokens)}
+        if self.temperature is not None:
+            settings["temperature"] = float(self.temperature)
+        last = "no Bedrock model configured (model.bedrock.name in config.yaml)"
+        for name in ([model] if model else []) + [m for m in self.models if m != model]:
+            for attempt in range(4):
+                try:
+                    reply = self.client().converse(modelId=name, messages=msgs, inferenceConfig=settings,
+                                                   **({"system": system} if system else {}))
+                except NoCredentialsError as e:
+                    raise ModelError("No AWS sign-in: set AWS_BEARER_TOKEN_BEDROCK (a Bedrock API key) in the .env "
+                                     "file next to config.yaml") from e
+                except ClientError as e:
+                    code = e.response.get("Error", {}).get("Code", "")
+                    msg = e.response.get("Error", {}).get("Message", "")[:200]
+                    last = f"{code} from {name}: {msg}"
+                    if code in _BEDROCK_BUSY:
+                        time.sleep(min(2 * (attempt + 1), 15))
+                        continue
+                    break                                          # access denied, bad model id ...: next model
+                except BotoCoreError as e:                         # network trouble: wait and retry
+                    last = f"{type(e).__name__}: {str(e)[:150]}"
+                    time.sleep(1 + attempt)
+                    continue
+                blocks = (reply.get("output", {}).get("message", {}) or {}).get("content", []) or []
+                content = "\n".join(b["text"] for b in blocks if b.get("text")).strip()
+                if not content:
+                    last = f"{name} returned no answer (stopReason={reply.get('stopReason')})"
+                    break
+                self.last_model = name
+                return SimpleNamespace(content=content)
+        raise ModelError(last)
+
+    def invoke(self, messages, model: str | None = None):
+        system, msgs = self._to_converse(messages)
+        return self.converse(system, msgs, model=model)
+
+
+_CLOUD = ("nvidia", "bedrock")
+
+
+@lru_cache(maxsize=2)
+def _cloud_client(name: str):
+    return BedrockChat() if name == "bedrock" else NvidiaChat()
+
+
+def get_cloud():
+    """The cloud client of the active provider (NVIDIA unless model.provider is "bedrock")."""
+    return _cloud_client("bedrock" if provider() == "bedrock" else "nvidia")
 
 
 def provider() -> str:
     return str(cfg("model", "provider", default="ollama")).lower()
 
 
+def _fallback_to_ollama() -> bool:
+    return bool(cfg("model", provider(), "fallback_to_ollama", default=True))
+
+
+def fast_model() -> str | None:
+    """The quick (and picture-reading) model for the screen guide's steps, for the active provider."""
+    if provider() == "bedrock":
+        return cfg("model", "bedrock", "fast_name", default=None) or None
+    if provider() == "nvidia":
+        return cfg("guide", "model", default=None) or None
+    return None
+
+
 def describe_model() -> str:
     if provider() == "nvidia":
         return f"{cfg('model', 'nvidia', 'name')} (NVIDIA cloud)"
+    if provider() == "bedrock":
+        return f"{cfg('model', 'bedrock', 'name')} (Amazon Bedrock, {get_cloud().region})"
     return f"{cfg('model', 'name')} (local Ollama)"
+
+
+def ask_image(system: str, text: str, jpeg: bytes, model: str | None = None, max_tokens: int = 800,
+              timeout: int = 40) -> str:
+    """One call with a picture (a JPEG) and a question; returns the model's text. Cloud providers only."""
+    import base64
+    cloud = get_cloud()
+    text, _ = redact(text)
+    if provider() == "bedrock":
+        msgs = [{"role": "user", "content": [{"text": text}, {"image": {"format": "jpeg", "source": {"bytes": jpeg}}}]}]
+        return cloud.converse([{"text": system}], msgs, model=model or fast_model(), max_tokens=max_tokens).content
+    uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    r = requests.post(f"{cloud.base_url}/chat/completions", headers=cloud._headers(), timeout=timeout, json={
+        "model": model or fast_model() or cloud.models[0], "max_tokens": max_tokens, "temperature": 0,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": [{"type": "text", "text": text},
+                                                  {"type": "image_url", "image_url": {"url": uri}}]}]})
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
 
 
 def _invoke(messages, model: str | None = None):
     """One model call through the active provider, with the optional local fallback for cloud failures.
     model: a preferred cloud model for this call (ignored for the local provider)."""
     primary = get_llm()
+    cloud = provider() in _CLOUD
     try:
-        return primary.invoke(messages, model=model) if (model and provider() == "nvidia") else primary.invoke(messages)
+        return primary.invoke(messages, model=model) if (model and cloud) else primary.invoke(messages)
     except ModelError as e:                                  # the cloud client reports its failures this way
-        if provider() != "nvidia" or not cfg("model", "nvidia", "fallback_to_ollama", default=True):
+        if not cloud or not _fallback_to_ollama():
             raise ModelError(f"Could not reach the cloud model ({e})") from e
         cloud_error = str(e)
     except Exception as e:
-        if provider() == "nvidia":
+        if cloud:
             raise ModelError(f"The model call failed ({type(e).__name__}: {str(e)[:200]})") from e
         raise ModelError(
             f"Could not reach the local model '{cfg('model', 'name')}' at "
@@ -153,7 +293,7 @@ def _invoke(messages, model: str | None = None):
 
 def get_llm():
     """Back-compat: the active chat object (cloud client or Ollama)."""
-    return get_cloud() if provider() == "nvidia" else get_ollama()
+    return get_cloud() if provider() in _CLOUD else get_ollama()
 
 
 def _parse(text: str) -> dict:

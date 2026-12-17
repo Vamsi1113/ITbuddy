@@ -11,7 +11,7 @@ from safety.redact import redact
 from tools import knowledge, security, settings, software, tickets
 from tools.registry import R0, TOOLS, catalogue_text, tools_for, validate_args
 
-SAMPLE_ARGS = {"host": "www.microsoft.com", "port": 443, "setting": "developer_mode", "device_class": "Monitor",
+SAMPLE_ARGS = {"status": "all", "host": "www.microsoft.com", "port": 443, "setting": "developer_mode", "device_class": "Monitor",
                "search": "microsoft", "days": 3, "hours": 6, "name": "zoom", "url": "https://www.microsoft.com",
                "query": "how do I connect to the vpn", "ticket": "ITB-0001",
                "symptoms": "vpn keeps disconnecting", "doc_id": "network_and_vpn", "section": "VPN",

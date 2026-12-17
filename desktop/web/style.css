@@ -33,6 +33,9 @@ svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width:
   border-image: linear-gradient(90deg, var(--teal), #9AD3F0 35%, var(--mint) 65%, var(--teal)) 1;
   box-shadow: 0 6px 18px rgba(47, 74, 99, .14); }
 .bar { height: 32px; display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 0; }
+#btn-hub { padding: 0 9px; color: var(--slate); border-radius: 10px;
+  background: rgba(255,255,255,.72); font-size: 12px; font-weight: 600; cursor: pointer; }
+#btn-hub:hover, #btn-hub:focus-visible { background: white; }
 .tools, .win { display: flex; gap: 2px; }
 .icon { width: 28px; height: 26px; border-radius: 8px; display: grid; place-items: center; color: var(--slate);
   transition: background .15s, color .15s, transform .15s; }
@@ -249,3 +252,6 @@ textarea::placeholder { color: rgba(19, 27, 43, .42); }
 .suggest { flex-wrap: wrap; overflow-x: hidden; overflow-y: auto; max-height: 82px; }
 .cmp th, .cmp td { white-space: nowrap; } .cmp td:first-child, .cmp th:first-child { white-space: normal; }
 textarea:focus-visible { outline: none; }
+
+.typing .bubble:has(.progress-copy) { width: auto; max-width: 100%; height: auto; gap: 3px; }
+.progress-copy { margin-left: 6px; font-size: 12px; line-height: 1.4; color: var(--navy, #131B2B); }

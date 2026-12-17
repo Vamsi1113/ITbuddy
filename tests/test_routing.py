@@ -1,8 +1,9 @@
 """Routing check: sample requests must reach the correct specialist at least 90% of the time.
 
-Needs Ollama running with the configured model, so it is skipped otherwise.
+Integration tests for the configured model. Skip when the matching provider is unavailable.
 Run it alone with:  pytest tests/test_routing.py -s
 """
+import os
 import urllib.request
 
 import pytest
@@ -38,7 +39,12 @@ SAMPLES = [
 ]
 
 
-def _ollama_up() -> bool:
+def _model_available() -> bool:
+    provider = cfg("model", "provider", default="ollama")
+    if provider == "nvidia":
+        return bool(os.environ.get(cfg("model", "nvidia", "api_key_env", default="NVIDIA_API_KEY")))
+    if provider != "ollama":
+        return False
     try:
         urllib.request.urlopen(cfg("model", "base_url") + "/api/version", timeout=2)
         return True
@@ -46,7 +52,7 @@ def _ollama_up() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _ollama_up(), reason="Ollama is not running")
+@pytest.mark.skipif(not _model_available(), reason="Configured routing model is unavailable")
 def test_samples_route_correctly_at_least_90_percent():
     wrong = []
     for text, expected in SAMPLES:
@@ -58,6 +64,6 @@ def test_samples_route_correctly_at_least_90_percent():
     assert len(wrong) <= len(SAMPLES) // 10, wrong
 
 
-@pytest.mark.skipif(not _ollama_up(), reason="Ollama is not running")
+@pytest.mark.skipif(not _model_available(), reason="Configured routing model is unavailable")
 def test_unrelated_request_goes_to_none():
     assert router.route("What is the capital of France?")["agent"] == "none"

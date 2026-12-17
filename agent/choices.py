@@ -67,6 +67,8 @@ _EXAMPLES = [send("Open YouTube", "open youtube.com", "Opens in your browser"),
 def after_no(agent: str, proposal: dict, request: str) -> list[dict]:
     """Options after the user declined an approval card."""
     fix = proposal.get("fix")
+    if fix in ("raise_ticket", "add_ticket_comment"):
+        return [send("My tickets", "Show my tickets")]
     if agent == "computer_use":
         return [_try_again(request)]
     declined = {fix} | {s.get("tool") for s in proposal.get("steps") or []}

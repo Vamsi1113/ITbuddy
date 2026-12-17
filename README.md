@@ -1,48 +1,62 @@
 # Tobi
 
-A Windows desktop IT support agent. It answers questions from real system data, diagnoses problems,
-fixes them after the user approves, re-checks the system to prove the fix worked, and opens a ticket
-for IT when something is beyond it. By default it uses NVIDIA-hosted Nemotron (free API key in `.env`); set `model.provider: ollama` in
-`config.yaml` to keep everything on the machine with a local Ollama model.
+Tobi is a Windows desktop IT support agent. It can check a device, explain a problem, propose a fix
+and prepare a ticket for review. Tobi Hub brings together local tickets, personal CSV exports, Jira Service
+Management and ServiceNow incidents. Chat and the optional image explanation use NVIDIA Nemotron.
+The current configuration disables automatic fallback to a local model.
 
 **Run it only inside the test VM, never on a real employee machine.**
 
 ## Setup
 
-```powershell
-# 1. Ollama: one model in memory at a time
-setx OLLAMA_MAX_LOADED_MODELS 1
-setx OLLAMA_KEEP_ALIVE 30m
-ollama pull qwen2.5:7b          # the model named in config.yaml
+Use a single-user Windows test VM. Add your NVIDIA key as `NVIDIA_API_KEY` to the git-ignored `.env` in this
+folder. See [connector setup](CONNECTORS_SETUP.md) for optional ticket accounts. Never put credentials into chat.
+Run these commands from this folder in PowerShell.
 
-# 2. Python environment (3.11 or later)
+```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# 3. Check the model answers and see its speed
-.\.venv\Scripts\python.exe scripts\check_model.py
+.\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-The browser task uses the Edge that ships with Windows (`browser.channel: msedge`), so
-`playwright install chromium` is not needed.
+## Tobi Hub
 
-To use `qwen3:8b` instead: `ollama pull qwen3:8b`, then set `model.name: qwen3:8b` and
-`model.reasoning: false` in `config.yaml`. No code changes.
+**Operations** lets you explore 15 decision-support workflows and two evidence registers. Try “Show an example of asset allocation” in chat or enter your own data in the Hub. See the [Operations guide](OPERATIONS.md) for templates, privacy, approval simulations and follow-up checks.
 
-## Run
+Click **Tobi Hub** in the desktop chat header or open [the local Hub](http://127.0.0.1:8501/?view=hub)
+after starting Streamlit. The app binds to loopback. It uses the account and files of the process running it.
+Keep it on a private test VM. It has no multi-user web authentication.
+
+- **My tickets** combines active and resolved requests. Search by issue, reference or recorded fix.
+  Refresh updates both ready providers. Saved copies and failed connections are labelled. Select a ticket to
+  check replies. Local tickets can be marked resolved with a note, and a separate checkbox allows reuse.
+- **Get help** offers a meeting check, recent changes and undo for a supported Windows preference.
+  Enter a problem to see possible duplicate tickets and past fixes before drafting in Chat. Desktop reminders
+  are opt-in. When enabled, the desktop checks battery, disk and memory every five minutes during daytime.
+- **Explain an error screenshot** accepts a cropped PNG or JPEG. Remove sensitive information yourself.
+  Only the preview is sent to NVIDIA, and only after clicking the send button. The explanation cannot run tools.
+- **Import history** accepts personal UTF-8 CSV exports up to 2 MB and 2,000 rows. Each upload replaces the prior
+  import for that source in this session. Imports are read-only, are excluded from chat and learning, and disappear
+  when the session ends. Typical headings are `ref,title,status,priority,created,updated,resolution`.
+- **Chat** asks for approval before creating tickets or posting replies. A local ticket stays on this computer
+  and does not reach IT. A failed check is not proof of a successful fix. Use **History** for the audit trail.
+
+The **Let Tobi reuse this fix** option is off by default. If enabled, the local ticket title and resolution can enter
+the searchable knowledge index and may be sent to NVIDIA for embeddings and answers. Remove personal details first.
+Clearing the option and saving removes that entry from the local index. This does not recall previous model requests.
+
+## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py        # chat interface, http://localhost:8501
-.\.venv\Scripts\python.exe cli.py "Is developer mode on?"  # terminal; add --yes / --no for approvals
-.\.venv\Scripts\python.exe -m pytest tests -q             # tests (routing test needs Ollama)
+.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Pages in the interface: **Chat**, **Tickets**, **History** (audit trail) and **What I can do**
-(every tool with its risk tier). The sidebar has a **Read-only mode** switch (kill switch).
+The routing integration tests can call the configured model when credentials are available. Tests for Hub providers
+use simulated API responses. The browser tool uses Microsoft Edge.
 
 ## What it can do
 
-58 tools in 12 specialists. Each tool belongs to exactly one specialist.
+Each registered tool has a risk tier and an owning domain. The examples below cover the main specialists.
 
 | Specialist | Ask it things like | Read-only checks (R0) | Changes (need approval) |
 |---|---|---|---|
@@ -80,17 +94,17 @@ route -> plan -> run checks -> answer -> policy gate -> approval -> execute -> v
 1. **Redact.** Passwords, keys and card numbers pasted into the chat are removed before the model or the log sees them.
 2. **R3 check (Python).** Requests for actions the agent must never do itself (password reset, install,
    switch off protection, admin rights, registry, delete user files, read another person's data) are not
-   sent to the model. A ticket is opened instead.
+   sent to the model. Tobi can offer a ticket for approval.
 3. **Route.** One short model call picks a specialist, or asks one clarifying question.
 4. **Plan.** One short model call picks 1 to 4 read-only tools from that specialist's own list.
    If the model's plan stays malformed after two retries, the specialist's default plan is used.
 5. **Answer.** One model call answers from the tool output and may pick one fix from the specialist's
-   change tools, `escalate` (open a ticket) or `none`.
+   change tools, `escalate` (draft a ticket) or `none`.
 6. **Policy gate (Python).** Tool ownership, risk tier, argument types, allow-lists, read-only mode and the
    10-calls-per-request limit are checked in code. A prompt is never the safety control.
 7. **Approval.** Every change pauses with Approve / Reject and shows what will change and the risk tier.
 8. **Verify.** The checks run again and before/after values are shown. A failed or ineffective fix is
-   reported as such, is not retried, and gets a ticket with the diagnostics attached.
+   reported with a follow-up option to draft a ticket. An action without a conclusive check is marked done.
 9. **Audit.** Request, route, plan, every tool call with arguments, blocked actions, approval, result,
    ticket and user feedback go to `data/audit.db`.
 
@@ -101,9 +115,9 @@ route -> plan -> run checks -> answer -> policy gate -> approval -> execute -> v
 | R0 | Read-only | Runs automatically |
 | R1 | Low-impact, reversible change | Needs user approval |
 | R2 | Medium change, not reversible | Needs user approval, shown with a stronger warning |
-| R3 | High impact or irreversible | Never executed. A ticket is opened for IT |
+| R3 | High impact or irreversible | Never executed. Tobi can propose a ticket for IT |
 
-There is no shell tool. PowerShell is only called with fixed scripts; at most one validated argument
+The optional shell connector is disabled by default. Diagnostic PowerShell tools use fixed scripts and at most one validated argument
 is passed through an environment variable, never spliced into the command.
 
 ## Coverage of the full capability specification
@@ -113,7 +127,7 @@ part that can run on one machine without those systems, and is honest about the 
 
 | Spec section | Status here |
 |---|---|
-| 1 Intake | Routing, one clarifying question, secret detection, feedback thumbs. Not built: channels other than the web chat and CLI, translation, screenshot/log upload, sentiment |
+| 1 Intake | Routing, one clarifying question, secret detection, feedback thumbs. Desktop chat, web chat, CLI and opt-in error screenshot explanations |
 | 2 Identity and access | Read-only account facts only. Password reset, unlock, MFA, groups, licences, onboarding/offboarding need a directory connector: they become tickets |
 | 3 Endpoint diagnostics | Built for Windows: system, processes, disk, battery, event log, crashes, startup, software, devices, network, Wi-Fi, port, certificate, proxy, VPN, clock, call quality. Not built: SMART details, thermal, crash-dump analysis, packet capture, speed test |
 | 4 Endpoint remediation | Built: close process, temp cleanup, app cache, recycle bin, DNS flush, print queue, personal preferences, quick scan. Not built (need admin rights or are R3): service restart, driver/BIOS, registry fixes, restore points, reboot, Office/Outlook repair, macOS/Linux/mobile |

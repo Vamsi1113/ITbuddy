@@ -1,16 +1,18 @@
 """Ticket desk: Tobi's own record of every ticket (SQLite), forwarded to the organisation's ITSM platform.
 
-The agent opens a ticket whenever it cannot or may not solve something itself, with a full context package so the
+After approval, Tobi saves a ticket with the reviewed context so the
 user never has to repeat themselves. When an ITSM connector is ready (ServiceNow, Jira Service Management; see
 connectors/itsm.py) the same ticket is raised there and its number (INC0010023, IT-12) is what the user sees; status
 and IT's replies are then read live from the platform. When the platform cannot be reached the ticket is kept here
-and sent as soon as it answers (the watcher retries), so a ticket is never lost.
+and retried by the desktop watcher unless a write may have already reached the platform.
 """
 from __future__ import annotations
 
+import getpass
+import json
+import re
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import appconfig
@@ -38,7 +40,8 @@ CREATE TABLE IF NOT EXISTS tickets (
 """
 # added later: where the ticket also lives (ServiceNow, Jira ...), and what Tobi last saw there
 _EXTERNAL = {"external_system": "TEXT", "external_ref": "TEXT", "external_url": "TEXT", "external_status": "TEXT",
-             "last_comment": "TEXT", "sync_error": "TEXT"}
+             "last_comment": "TEXT", "sync_error": "TEXT", "resolution": "TEXT", "reuse_fix": "INTEGER DEFAULT 0",
+             "delivery_unknown": "INTEGER DEFAULT 0"}
 
 
 def _now() -> str:
@@ -62,6 +65,8 @@ def ticket_ref(ticket_id: int) -> str:
 
 def _provider(backend: str | None = None):
     from connectors import itsm
+    if backend == "local" or str(appconfig.cfg("tickets", "backend", default="auto")).strip().lower() == "local":
+        return None
     if backend:
         return itsm.PROVIDERS.get(backend) if itsm.ready(backend) else None
     return itsm.active()
@@ -76,14 +81,16 @@ def _send(ticket_id: int, provider) -> dict:
         out = provider.create(row["title"], row["summary"] or row["title"], row["priority"], row["category"],
                               itsm.requester_email(), row["work_notes"] or "")
     except Exception as e:                       # the platform is down or refused: keep it here, retry later
-        msg = str(e)[:300]
+        unknown = isinstance(e, itsm.DeliveryUnknown) or not isinstance(e, itsm.ItsmError)
+        msg = ("Delivery unconfirmed. Check the portal before trying again." if unknown
+               else "The platform is unavailable or did not accept the request.")
         with _lock, _connect() as conn:
-            conn.execute("UPDATE tickets SET external_system = ?, sync_error = ?, updated = ? WHERE id = ?",
-                         (provider.id, msg, _now(), ticket_id))
-        return {"sync_error": msg}
+            conn.execute("UPDATE tickets SET external_system = ?, sync_error = ?, delivery_unknown = ?, "
+                         "updated = ? WHERE id = ?", (provider.id, msg, int(unknown), _now(), ticket_id))
+        return {"sync_error": msg, "delivery_unknown": unknown}
     with _lock, _connect() as conn:
         conn.execute("UPDATE tickets SET external_system = ?, external_ref = ?, external_url = ?, external_status = ?, "
-                     "last_comment = '', sync_error = NULL, updated = ? WHERE id = ?",
+                     "last_comment = '', sync_error = NULL, delivery_unknown = 0, updated = ? WHERE id = ?",
                      (provider.id, out["ref"], out.get("url", ""), out.get("status", ""), _now(), ticket_id))
     return out
 
@@ -94,8 +101,8 @@ def create_ticket(title: str, summary: str, *, category: str = "incident", prior
 
     Returns {"id", "ref", "local_ref", "priority", "category"} plus {"system", "external_ref", "url", "status"} when the
     platform took it, or {"sync_error"} when it could not (then it is sent automatically later)."""
-    import getpass
-
+    from connectors.itsm import safe_text
+    title, summary, work_notes = safe_text(title, 120), safe_text(summary, 3000), safe_text(work_notes, 4000)
     category = category if category in CATEGORIES else "incident"
     priority = priority if priority in PRIORITIES else "P3"
     with _lock, _connect() as conn:
@@ -114,7 +121,7 @@ def create_ticket(title: str, summary: str, *, category: str = "incident", prior
         if sent.get("ref"):
             out.update(ref=sent["ref"], external_ref=sent["ref"], url=sent.get("url", ""), status=sent.get("status", ""))
         else:
-            out["sync_error"] = sent["sync_error"]
+            out.update(sync_error=sent["sync_error"], delivery_unknown=sent["delivery_unknown"])
     return out
 
 
@@ -122,7 +129,10 @@ def sync_pending() -> int:
     """Send tickets that could not reach their platform yet. Returns how many went through."""
     with _lock, _connect() as conn:
         rows = [dict(r) for r in conn.execute("SELECT id, external_system FROM tickets WHERE external_system IS NOT NULL "
-                                               "AND (external_ref IS NULL OR external_ref = '') AND status = 'open'")]
+                                               "AND (external_ref IS NULL OR external_ref = '') AND status = 'open' AND delivery_unknown = 0 AND requester = ?", (getpass.getuser(),))]
+    from safety.policy import is_read_only
+    if is_read_only():
+        return 0
     done = 0
     for r in rows:
         p = _provider(r["external_system"])
@@ -136,7 +146,8 @@ def open_external() -> list[dict]:
     with _lock, _connect() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT * FROM tickets WHERE external_ref IS NOT NULL AND external_ref != '' "
-            "AND status NOT IN ('resolved', 'closed') ORDER BY id DESC LIMIT 30")]
+            "AND status NOT IN ('resolved', 'closed') AND requester = ? ORDER BY id DESC LIMIT 30",
+            (getpass.getuser(),))]
 
 
 def update_external(ticket_id: int, *, status: str, last_comment: str, resolved: bool = False) -> None:
@@ -151,28 +162,42 @@ def add_work_note(ticket_id: int, note: str) -> None:
                      (f"\n[{_now()}] {note[:1500]}", _now(), ticket_id))
 
 
-def set_status(ticket_id: int, status: str) -> None:
+def set_status(ticket_id: int, status: str, resolution: str = "", *, reuse_fix=False) -> bool:
+    """A user-confirmed status edit on their own local ticket only."""
+    from connectors.itsm import safe_text
+    from safety.policy import is_read_only
+    if is_read_only() or status not in ("open", "in_progress", "resolved", "closed"):
+        return False
+    note = safe_text(resolution.strip(), 1500) if status in ("resolved", "closed") else ""
     with _lock, _connect() as conn:
-        conn.execute("UPDATE tickets SET status = ?, updated = ? WHERE id = ?", (status, _now(), ticket_id))
+        return bool(conn.execute("UPDATE tickets SET status = ?, resolution = ?, reuse_fix = ?, updated = ? "
+                                 "WHERE id = ? AND requester = ? AND external_system IS NULL",
+                                 (status, note, int(bool(reuse_fix and note)), _now(), ticket_id, getpass.getuser())).rowcount)
 
 
 def all_tickets(limit: int = 200) -> list[dict]:
     with _lock, _connect() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM tickets ORDER BY id DESC LIMIT ?", (limit,))]
+        return [dict(r) for r in conn.execute("SELECT * FROM tickets WHERE requester = ? ORDER BY id DESC LIMIT ?",
+                                             (getpass.getuser(), limit))]
 
 
 def _parse_ref(ticket: str) -> int | None:
-    digits = "".join(ch for ch in str(ticket) if ch.isdigit())
-    return int(digits) if digits else None
+    match = re.fullmatch(r"ITB-(\d{1,14})", str(ticket).strip(), re.I)
+    return int(match.group(1)) if match else None
 
 
 def _find(ticket: str) -> dict | None:
-    """The local record for ITB-0003, or for the platform's own number (INC0010023, IT-12)."""
     text = str(ticket or "").strip()
+    local_id = _parse_ref(text)
+    if not text:
+        return None
     with _lock, _connect() as conn:
-        row = conn.execute("SELECT * FROM tickets WHERE UPPER(external_ref) = ?", (text.upper(),)).fetchone()
-        if row is None and text.upper().startswith("ITB") and _parse_ref(text) is not None:
-            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (_parse_ref(text),)).fetchone()
+        if local_id is None:
+            row = conn.execute("SELECT * FROM tickets WHERE UPPER(external_ref) = ? AND requester = ?",
+                               (text.upper(), getpass.getuser())).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM tickets WHERE id = ? AND requester = ?",
+                               (local_id, getpass.getuser())).fetchone()
     return dict(row) if row else None
 
 
@@ -198,28 +223,36 @@ def _shown(row: dict, live: dict | None) -> dict:
         p = itsm.PROVIDERS.get(row["external_system"])
         out.update(system=p.name if p else row["external_system"], url=row.get("external_url") or "",
                    local_ref=ticket_ref(row["id"]))
+    elif row.get("delivery_unknown"):
+        out["note"] = "Delivery unconfirmed. Check the portal before trying again."
     elif row.get("sync_error"):
         out["note"] = "not on the IT platform yet (it will be sent automatically)"
     return out
 
 
-@tool("it_request", R0, "List this user's most recent IT tickets and their live status.")
-def list_my_tickets() -> dict:
-    rows = all_tickets(8)
-    with ThreadPoolExecutor(max_workers=4) as pool:          # each platform ticket is read live, side by side
-        lives = list(pool.map(_live, rows))
-    shown = [_shown(r, lv) for r, lv in zip(rows, lives)]
-    known = {t["ref"].upper() for t in shown}
-    p = _provider()
-    if p is not None:                                        # tickets the user raised on the platform itself
-        try:
-            for t in p.list_open():
-                if t.get("ref") and t["ref"].upper() not in known:
-                    shown.append({"ref": t["ref"], "title": t["title"][:60], "status": t["status"], "priority": t.get("priority", ""),
-                                  "created": "", "system": p.name, "url": t.get("url", "")})
-        except Exception:
-            pass
-    return {"ok": True, "count": len(shown), "tickets": shown}
+@tool("it_request", R0, "List this user's recent local and connected tickets, including resolutions.",
+      params=(Param("status", "str", "filter by status", choices=("all", "open", "resolved"), required=False),))
+def list_my_tickets(status: str = "all") -> dict:
+    import hub
+    live = hub.refresh()
+    rows = hub.history(live)
+    if status == "open":
+        rows = [r for r in rows if r["group"] in ("Open", "Needs reply")]
+    elif status == "resolved":
+        rows = [r for r in rows if r["group"] == "Resolved"]
+    out = {"ok": True, "count": len(rows), "tickets": [],
+           "unavailable": [hub.NAMES[k] for k, v in live.items() if v["failed"]]}
+    for row in rows[:8]:
+        item = {k: row[k] for k in ("ref", "status", "priority")}
+        item.update(title=row["title"][:60], created=row["created"][:16].replace("T", " "),
+                    system=hub.NAMES[row["source"]])
+        if row["origin"] in ("Saved copy", "Delivery pending", "Check delivery"):
+            item["status"] += " (" + row["origin"] + ")"
+        out["tickets"].append(item)
+        if len(json.dumps(out)) > 1450:
+            out["tickets"].pop()
+            break
+    return out
 
 
 @tool("it_request", R0, "Status and details of one ticket: ITB-0003, a ServiceNow number such as INC0010023 or a Jira "
@@ -237,13 +270,17 @@ def get_ticket(ticket: str) -> dict:
                 return {"ok": False, "error": str(e)[:250]}
             return {"ok": True, "ref": live["ref"], "title": live["title"], "status": live["status"],
                     "priority": live.get("priority", ""), "created": "", "system": p.name, "url": live.get("url", ""),
-                    "comments": [c for c in live.get("comments") or [] if not c.get("mine")][-3:]}
+                    "resolution": live.get("resolution", ""), "comments": [c for c in live.get("comments") or [] if not c.get("mine")][-3:]}
         if _parse_ref(ticket) is None:
             return {"ok": False, "error": "Give a ticket reference such as ITB-0003, INC0010023 or IT-12"}
         return {"ok": False, "error": f"No ticket {str(ticket).strip().upper()}"}
     live = _live(row)
     out = {"ok": True, **_shown(row, live), "title": row["title"], "category": row["category"],
            "summary": (row["summary"] or "")[:500]}
+    if row.get("resolution"):
+        out["resolution"] = row["resolution"]
+    if not live and row.get("external_ref"):
+        out["note"] = "Showing a saved copy. I couldn't check the latest status."
     if live:
         out["comments"] = [c for c in live.get("comments") or [] if not c.get("mine")][-3:]
         if live.get("assigned_to"):
@@ -256,14 +293,21 @@ def get_ticket(ticket: str) -> dict:
 @tool("it_request", R1, "Raise a ticket for the IT team (for things IT staff must do, or when nothing else worked).",
       params=(Param("title", "str", "short title", max_len=120),
               Param("summary", "str", "what is needed and what was already tried", max_len=800),
+              Param("category", "str", "request type", choices=CATEGORIES, required=False),
+              Param("backend", "str", "destination", choices=("local", "servicenow", "jira"), required=False),
+              Param("work_notes", "str", "checks and findings", max_len=1200, required=False),
               Param("priority", "str", "P1 team blocked or security emergency, P2 one person cannot work, "
                                        "P3 normal, P4 question", choices=PRIORITIES, required=False)),
       change_note="A ticket is created for the IT team (in your organisation's IT platform when it is connected), "
                   "with the text shown.",
       summary="Raise a ticket: {title}")
-def raise_ticket(title: str, summary: str, priority: str = "P3") -> dict:
-    t = create_ticket(title, summary, priority=priority or "P3")
-    return {"ok": True, **{k: t[k] for k in ("ref", "priority", "system", "url", "sync_error") if t.get(k)}}
+def raise_ticket(title: str, summary: str, priority: str = "P3", category: str = "incident",
+                 backend: str = "", work_notes: str = "", *, task_id: str | None = None) -> dict:
+    if backend and backend != getattr(_provider(), "id", "local"):
+        return {"ok": False, "error": "The ticket destination changed. Please review the ticket again."}
+    t = create_ticket(title, summary, priority=priority or "P3", category=category, backend=backend,
+                      work_notes=work_notes, task_id=task_id)
+    return {"ok": True, **{k: t[k] for k in ("ref", "local_ref", "priority", "system", "url", "sync_error", "delivery_unknown") if t.get(k)}}
 
 
 @tool("it_request", R1, "Add a comment to one of the user's tickets (more details, an answer to IT's question, "
@@ -278,17 +322,24 @@ def add_ticket_comment(ticket: str, comment: str) -> dict:
     p = None
     ref = str(ticket).strip().upper()
     if row is not None:
-        add_work_note(row["id"], f"User: {comment}")
         if row.get("external_ref"):
             p, ref = _provider(row["external_system"]), row["external_ref"]
+            if p is None:
+                return {"ok": False, "error": "The ticket service is disconnected. Your comment was not sent."}
+        elif row.get("external_system"):
+            return {"ok": False, "error": "Wait for delivery before commenting."}
     else:
         p = itsm.owner_of(ticket)
         if p is None:
             return {"ok": False, "error": f"No ticket {ref}"}
+    comment = itsm.safe_text(comment, 1500)
     if p is None:
+        add_work_note(row["id"], f"User: {comment}")
         return {"ok": True, "ref": ticket_ref(row["id"]), "note": "added to the ticket here"}
     try:
         p.comment(ref, comment)
     except Exception as e:
         return {"ok": False, "error": str(e)[:250]}
+    if row:
+        add_work_note(row["id"], f"User: {comment}")
     return {"ok": True, "ref": ref, "system": p.name}

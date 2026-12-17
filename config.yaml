@@ -2,10 +2,21 @@
 
 model:
   # "nvidia" = NVIDIA-hosted Nemotron through the OpenAI-compatible API (key in .env as NVIDIA_API_KEY).
+  # "bedrock" = Amazon Bedrock (Claude and other models, paid from AWS credits; key in .env as AWS_BEARER_TOKEN_BEDROCK).
   # "ollama" = the local model below. Prompts sent to the cloud are redacted of passwords, tokens and keys,
   # but they do contain the request text and the tool results (system data) - use "ollama" for data that
   # must stay on this machine.
   provider: nvidia
+  bedrock:
+    # Setup: see "Amazon Bedrock (AWS credits)" in CONNECTORS_SETUP.md. Model ids are the inference profile ids
+    # from the Bedrock console (Model catalog -> the model -> "Inference profile ID"); "us." ones need a US region.
+    region: us-east-1                              # or AWS_REGION in .env
+    name: us.anthropic.claude-sonnet-5-5           # main model: routing, answers, Autopilot
+    fallback_name: us.anthropic.claude-haiku-5-5   # tried if the first is busy, refused or errors
+    fast_name: us.anthropic.claude-haiku-5-5       # the screen guide's steps (it also reads pictures of a window)
+    max_tokens: 4096
+    temperature: 0
+    fallback_to_ollama: true  # use the local model below if Bedrock cannot be reached
   nvidia:
     base_url: https://integrate.api.nvidia.com/v1
     name: nvidia/nemotron-3-ultra-550b-a55b          # strongest; about 4 s per call
@@ -14,7 +25,7 @@ model:
     api_key_env: NVIDIA_API_KEY
     max_tokens: 4096          # reasoning models spend part of this on thinking
     temperature: 0
-    fallback_to_ollama: true  # use the local model below if the cloud cannot be reached
+    fallback_to_ollama: false # keep chat on the configured Nemotron models
     extra_body: {}            # extra request fields, for example {reasoning_effort: low}
   # --- local Ollama model (used when provider is "ollama", or as the fallback) ---
   # PRD target is qwen3:8b (fallback qwen3:4b). This VM has qwen2.5:7b pulled and
@@ -55,7 +66,7 @@ guide:
   answer_minutes: 5         # after Tobi asks something, what the user types this long after goes to the guide
   min_seconds_between_steps: 6   # do not post a new step more often than this while the screen keeps changing
   thin_page_items: 6        # fewer readable items than this: wait for the page, then look at a picture of the window
-  screenshot_fallback: true # the picture is of that window only, password boxes blacked out, sent to the model above
+  screenshot_fallback: false # the picture is of that window only, password boxes blacked out, sent to the model above
   model: nvidia/nemotron-3.5-super-vl-120b-a12b   # a fast model for each step (about 4 s); the main model needs ~20 s
   browser_toolbar_px: 110     # height of the browser's own toolbar, ignored when reading a web page
 
@@ -323,7 +334,7 @@ connectors:
       - '%USERPROFILE%\Downloads'
     max_read_kb: 200
   shell:
-    enabled: true            # PowerShell: each command needs approval and passes a deny-list
+    enabled: false            # PowerShell: each command needs approval and passes a deny-list
   web:
     enabled: true            # read public web pages and search
   directory:
@@ -361,7 +372,7 @@ connectors:
     share_folder: Shared by Tobi    # where uploads go (created if missing)
     sync_minutes: 10
     max_upload_mb: 100
-    link_scope: anyone       # a view link without an e-mail: anyone (with the link) | domain (only your Workspace domain)
+    link_scope: domain       # a view link without an e-mail: anyone (with the link) | domain (only your Workspace domain)
     domain: ""               # for link_scope: domain, for example contoso.com
     scopes: [https://www.googleapis.com/auth/drive]
 
@@ -375,7 +386,7 @@ tickets:
 # Live view: the interface shows a docked panel with screenshots of what the agent just did (a browser opening, a
 # folder, a file written ...). Screenshots stay on this computer (data/live) and are never sent to the model.
 live_view:
-  enabled: true
+  enabled: false
 
 # Autopilot: the general agent that chains tools across all connectors (plan, act, check, repeat).
 autopilot:

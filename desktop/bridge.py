@@ -50,8 +50,9 @@ def for_the_guide(text: str, history=None) -> bool:
     ("open msword", "install zoom"). Anything unclear goes to the guide too, which hands real new requests back."""
     t = text.replace("’", "'")
     from agent.specialists import COMPUTER_USE
-    from agent import desktop_requests
-    if desktop_requests.pick(t, history):
+    from agent import capabilities, desktop_requests, operations
+    if (capabilities.reply(t, history) or capabilities.asks_about_features(t)
+            or desktop_requests.pick(t, history) or operations.match(t)):
         return False
     if _ABOUT_SCREEN.search(t) or COMPUTER_USE.TELLING.search(t):
         return True
@@ -118,6 +119,10 @@ class Api:
         self._note_unread()
         self._push(type="notice", text=text)
 
+    def _reminder(self, text, choices):
+        self._note_unread()
+        self._push(type="notice", text=text, reminder=True, choices=choices)
+
     def _start_background(self) -> None:
         """The ticket watcher and the SharePoint SOP sync. Both stay quiet until their connector is set up."""
         from connectors.itsm import Watcher
@@ -125,7 +130,8 @@ class Api:
         from connectors.sharepoint import SopSync
         if getattr(self, "_watchers", None):
             return
-        self._watchers = [Watcher(self._notify), SopSync(), DriveSync()]
+        from agent.care import Reminders
+        self._watchers = [Watcher(self._notify), SopSync(), DriveSync(), Reminders(self._reminder)]
         for w in self._watchers:
             w.start()
 
@@ -138,13 +144,14 @@ class Api:
     # ------------------------------------------------------------------ startup info
     def info(self) -> dict:
         from agent.llm import describe_model
+        from agent import live
         from connectors.base import CONNECTORS
         from safety import policy
         return {
             "name": "Tobi",
             "model": describe_model(),
             "logo": data_uri(ASSETS / "logo.png") if (ASSETS / "logo.png").exists() else "",
-            "autopilot": self._autopilot, "live": True, "readOnly": policy.is_read_only(), "pinned": self._pinned,
+            "autopilot": self._autopilot, "live": live.is_enabled(), "readOnly": policy.is_read_only(), "pinned": self._pinned,
             "side": "left" if self._fix_east else "right",
             "connectorsReady": sum(1 for c in CONNECTORS.values() if c.status() == "ready"),
             "connectorsTotal": len(CONNECTORS),
@@ -461,19 +468,26 @@ class Api:
         except (ValueError, OSError):
             return False
 
-    def open_console(self) -> bool:
+    def open_console(self, review: str = "") -> bool:
         """The full Streamlit console: start it if it is not running, then open it in the browser."""
+        from agent.operations import REVIEWS
+        if not isinstance(review, str) or (review and review not in REVIEWS):
+            return False
         port = 8501
         with socket.socket() as s:
             running = s.connect_ex(("127.0.0.1", port)) == 0
         if not running:
             exe = sys.executable.replace("pythonw.exe", "python.exe")
-            subprocess.Popen([exe, "-m", "streamlit", "run", str(ROOT / "app.py"), "--server.headless", "true"],
+            subprocess.Popen([exe, "-m", "streamlit", "run", str(ROOT / "app.py"), "--server.headless", "true",
+                              "--server.address", "127.0.0.1", "--server.port", str(port)],
                              cwd=str(ROOT), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             for _ in range(30):
                 time.sleep(0.5)
                 with socket.socket() as s:
                     if s.connect_ex(("127.0.0.1", port)) == 0:
                         break
-        os.startfile(f"http://localhost:{port}")
+            else:
+                return False
+        query = f"&review={review}" if review else ""
+        os.startfile(f"http://127.0.0.1:{port}/?view=hub{query}")
         return True

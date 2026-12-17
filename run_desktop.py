@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wt
+import math
 import os
 import subprocess
 import sys
@@ -39,6 +40,22 @@ PET = 112                                           # size of the avatar window
 _SUFFIX = os.environ.get("ITBUDDY_INSTANCE", "")       # lets a test run beside the real app
 CHAT_TITLE, PET_TITLE = "Tobi" + _SUFFIX, "Tobi Pet" + _SUFFIX
 MUTEX_NAME, EVENT_NAME = "Local\\ITBuddyDesktop" + _SUFFIX, "Local\\ITBuddyShow" + _SUFFIX
+
+
+def _float_pet(pet) -> None:
+    """Move the clipped window in whole pixels so its dark edge stays fixed to the face."""
+    from desktop import winanim
+
+    hwnd = pet.native.Handle.ToInt64()
+    start = time.monotonic()
+    amplitude = 2 * winanim.scale(hwnd)
+    previous = 0
+    while not pet.events.closed.wait(0.04):
+        offset = round(amplitude * math.sin((time.monotonic() - start) * 2))
+        if offset != previous:
+            left, top, width, height = winanim.rect(hwnd)
+            winanim.set_rect(hwnd, left, top + offset - previous, width, height)
+            previous = offset
 
 
 def work_area() -> tuple[int, int, int, int]:
@@ -280,6 +297,9 @@ def main() -> int:
             full.crop(box).save(args.shot)                        # only our windows, never the rest of the screen
             window.destroy()
             pet.destroy()
+
+        if not testing:
+            _float_pet(pet)
 
     webview.start(after_start)                     # private mode: no profile folder to lock or clean up
     return 0

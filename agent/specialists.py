@@ -971,7 +971,8 @@ def _verify_generic(runner: ToolRunner, state: dict) -> dict:
     fixed = bool(result.get("ok"))
     note = ("The action completed." + ("" if rows else " The re-check shows no other change.")) if fixed \
         else "The action did not complete."
-    return {"comparison": rows, "fixed": fixed, "note": note}
+    return {"comparison": rows, "fixed": fixed, "action_only": True,
+            "note": "I completed the action. Is the original problem gone?" if fixed else note}
 
 
 # ---------------------------------------------------------------------------
@@ -1109,6 +1110,17 @@ VERIFIERS = {
 
 
 def verify(runner: ToolRunner, state: dict) -> dict:
+    if state["proposal"]["fix"] == "set_user_preference":
+        step = state["proposal"]["steps"][0]
+        from tools.settings import _PREFERENCES, HKCU, _reg
+        setting = step["args"]["setting"]
+        path, keys, on, off = _PREFERENCES[setting]
+        want = step["args"]["value"]
+        actual = [_reg(HKCU, path, key, None) for key in keys]
+        ok = all(n == (on if want == "on" else off) for n in actual)
+        return {"fixed": ok, "comparison": [],
+                "note": f"I checked that {setting.replace('_', ' ')} is {want}." if ok
+                        else "I couldn't verify the new setting."}
     if state["agent"] == "computer_use":
         return COMPUTER_USE.verify(runner, state)
     return VERIFIERS.get(state["proposal"]["fix"], _verify_generic)(runner, state)

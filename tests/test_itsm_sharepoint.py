@@ -35,14 +35,15 @@ class FakeServiceNow:
         q.update({k: str(v) for k, v in (kw.get("params") or {}).items()})
         path = u.path
         if path.endswith("/sys_user"):
-            return Resp(body={"result": [{"sys_id": "u-admin"}] if "user_name=admin" in q["sysparm_query"] else []})
+            return Resp(body={"result": [{"sys_id": "u-admin", "email": "nobody@example.com"}] if "email=nobody@example.com" in q["sysparm_query"] else []})
         if path.endswith("/table/incident") and method == "POST":
             self.sent.append(kw["json"])
             n = f"INC00100{len(self.incidents) + 1:02d}"
-            self.incidents[n] = {"sys_id": f"s{len(self.incidents) + 1}", "number": n, "state": "New",
+            self.incidents[n] = {"sys_id": f"s{len(self.incidents) + 1}", "number": n, "caller_id": kw["json"]["caller_id"], "state": "New",
                                  "short_description": kw["json"]["short_description"], "priority": "3 - Moderate"}
             return Resp(201, {"result": self.incidents[n]})
         if path.endswith("/table/incident") and method == "GET":
+            assert q["sysparm_query"].startswith("caller_id=u-admin^")
             if "number=" in q.get("sysparm_query", ""):
                 n = q["sysparm_query"].split("number=")[1]
                 return Resp(body={"result": [self.incidents[n]] if n in self.incidents else []})
@@ -141,7 +142,7 @@ class FakeJira:
             body = kw["json"]
             assert body["requestTypeId"] == "11" and body["serviceDeskId"] == "1"
             key = f"IT-{len(self.requests) + 1}"
-            self.requests[key] = {"issueKey": key, "currentStatus": {"status": "Waiting for support"},
+            self.requests[key] = {"issueKey": key, "reporter": {"accountId": "me-1"}, "currentStatus": {"status": "Waiting for support"},
                                   "requestFieldValues": [{"fieldId": "summary", "value": body["requestFieldValues"]["summary"]}],
                                   "_links": {"web": f"https://acme.atlassian.net/servicedesk/customer/portal/1/{key}"}}
             return Resp(201, self.requests[key])

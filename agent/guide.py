@@ -173,7 +173,8 @@ def model_step(goal: str, page: dict, said: list[str], stuck: bool = False, cont
              if popup else "SCREEN NOW")
     user = (f"USER'S GOAL: {goal[:300]}\n\n{guidance}WHAT YOU ALREADY TOLD THEM:\n{earlier}\n\n{asks}"
             f"{'' if popup else _new_text(new)}{where}:\n{screen.as_text(page, private=True)}")
-    return ask_json(prompts.GUIDE, user, validate, model=cfg("guide", "model", default=None) or None)
+    from agent.llm import fast_model
+    return ask_json(prompts.GUIDE, user, validate, model=fast_model())
 
 
 def _new_text(new: list | None) -> str:
@@ -188,17 +189,12 @@ def _new_text(new: list | None) -> str:
 def vision_step(goal: str, image, said: list[str], context: tuple[str, str] = ("", ""), told: str = "") -> dict:
     """The window shows too little text (an app that does not describe itself, a page still drawing): look at a picture
     of the window with the vision model. Password boxes are already blacked out in the picture."""
-    import base64
     import io
-    import json as _json
-
-    import requests
 
     from agent import prompts
-    from agent.llm import get_cloud, _parse
+    from agent.llm import ask_image, _parse
     buf = io.BytesIO()
     image.save(buf, "JPEG", quality=80)
-    uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
     kind, text = context
     earlier = "\n".join(f"- {s[:200]}" for s in said[-4:]) or _FIRST_LOOK
     wrote = f"THE USER WROTE TO YOU (answer them about this screen):\n{told[:500]}\n\n" if told else ""
@@ -207,13 +203,7 @@ def vision_step(goal: str, image, said: list[str], context: tuple[str, str] = ("
     ask = (f"USER'S GOAL: {goal[:300]}\n\n{('GUIDANCE:' + chr(10) + text[:2000] + chr(10) * 2) if text else ''}"
            f"WHAT YOU ALREADY TOLD THEM:\n{earlier}\n\n{wrote}The picture is the window the user is looking at. "
            f"{again}Give the target as 0.")
-    cloud = get_cloud()
-    r = requests.post(f"{cloud.base_url}/chat/completions", headers=cloud._headers(), timeout=40, json={
-        "model": cfg("guide", "model", default="nvidia/nemotron-3.5-super-vl-120b-a12b"), "max_tokens": 800, "temperature": 0,
-        "messages": [{"role": "system", "content": prompts.GUIDE},
-                     {"role": "user", "content": [{"type": "text", "text": ask}, {"type": "image_url", "image_url": {"url": uri}}]}]})
-    r.raise_for_status()
-    d = _parse(r.json()["choices"][0]["message"]["content"])
+    d = _parse(ask_image(prompts.GUIDE, ask, buf.getvalue(), max_tokens=800, timeout=40))
     say, extra = str(d.get("say") or "").strip(), _extras(d)
     if not say and not (extra["same"] or extra["other"]):
         raise ValueError("no step")

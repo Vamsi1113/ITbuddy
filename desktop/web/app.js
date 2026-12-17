@@ -106,7 +106,7 @@
 
   const OUTCOME = {
     fixed: ['ok', 'Done and verified'], done: ['ok', 'Done'], no_action: ['warn', 'Answered, nothing changed'],
-    escalated: ['warn', 'Ticket opened for IT'], not_fixed: ['warn', 'Problem remains, ticket opened'],
+    escalated: ['warn', 'Ticket saved'], not_fixed: ['warn', 'Needs attention'],
     rejected: ['bad', 'You declined, nothing changed'], refused: ['bad', 'Blocked by the safety policy'],
     unsupported: ['warn', 'I need a little more detail'], error: ['bad', 'Stopped with an error'],
   };
@@ -151,6 +151,14 @@
   function pick(btn) {
     const c = btn._choice;
     if (!c || state.busy) return;
+    if (c.review) {
+      btn.disabled = true;
+      call('open_console', c.review).then(ok => {
+        if (!ok) window.alert('I could not open this review in Tobi Hub.');
+        btn.disabled = false;
+      });
+      return;
+    }
     if (c.guide) {                                   // a guide button: Done, next / I'm stuck / Stop guiding
       mark(btn, true); retireChoices();
       addRow({ who: 'out', html: md(c.label) });
@@ -175,7 +183,7 @@
     const [kind, label] = OUTCOME[e.outcome] || ['warn', e.outcome || 'Done'];
     const chat = e.outcome === 'chat';
     for (let i = 0; i < parts.length; i++) {
-      if (i > 0) { typingOn(); await wait(Math.min(1300, 380 + parts[i].length * 8)); typingOff(); }
+      if (i > 0) { typingOn(); await wait(100); typingOff(); }
       const last = i === parts.length - 1;
       let html = '';
       if (i === 0 && !chat) html += `<span class="pill ${kind}">${esc(label)}</span>`;
@@ -207,7 +215,7 @@
     const row = addRow({ who: 'in', wide: true, cls: 'card-row', html:
       `<div class="card"><p class="say">${esc(say)}</p>` +
       (a.diagnosis ? `<div class="finding">${md(a.diagnosis)}</div>` : '') +
-      `<details class="more"><summary>Details</summary><span class="risk">${esc(risk)}</span>` +
+      `<details class="more" ${a.risk === 2 || /ticket|comment/i.test(a.summary) ? "open" : ""}><summary>Details</summary><span class="risk">${esc(risk)}</span>` +
       `<div class="lbl">What will change</div>${md(a.what_changes || '')}` +
       (steps ? `<div class="lbl">Steps</div><ol>${steps}</ol>` : '') + `</details>` +
       `<div class="actions"><button class="btn go" data-act="1">OK, do it</button><button class="btn no" data-act="0">Not now</button></div>` +
@@ -274,7 +282,13 @@
         state.steps.push(e);
         if (state.ticks) { state.ticks.textContent = '✓✓'; state.ticks.classList.add('read'); state.ticks = null; }
         if (!state.typingRow) typingOn();
-        setStatus(`typing… ${String(e.text || '').slice(0, 30)}`, true);
+        setStatus('working…', true);
+        const bubble = state.typingRow && state.typingRow.querySelector('.bubble');
+        if (bubble) {
+          let line = bubble.querySelector('.progress-copy');
+          if (!line) { line = document.createElement('span'); line.className = 'progress-copy'; bubble.appendChild(line); }
+          line.textContent = e.text || 'Checking…';
+        }
         addFeed(e); liveBadge(true);
       } else if (e.type === 'approval') {
         typingOff(); liveBadge(false); setBusy(false); addApproval(e);
@@ -290,7 +304,8 @@
         addRow({ who: 'in', html: `<span class="pill ${pill[0]}">${esc(pill[1])}</span>${md(e.say || '')}` });
         if (e.choices && e.choices.length) addChoices(e.choices);
       } else if (e.type === 'notice') {               // news from outside a request: IT updated a ticket
-        addRow({ who: 'in', html: `<span class="pill warn">Ticket update</span>${md(e.text || '')}` });
+        addRow({ who: 'in', html: `<span class="pill warn">${e.reminder ? 'Device tip' : 'Ticket update'}</span>${md(e.text || '')}` });
+        if (e.choices && e.choices.length) addChoices(e.choices);
       } else if (e.type === 'error') {
         typingOff(); liveBadge(false); setBusy(false);
         addRow({ who: 'in', html: `<span class="pill bad">Something went wrong</span>${md(e.message || '')}` });
@@ -410,12 +425,16 @@
     $('#opt-live').onchange = (e) => call('set_options', null, e.target.checked, null);
     $('#opt-readonly').onchange = (e) => call('set_options', null, null, e.target.checked);
     $('#opt-quit').onclick = () => call('quit');
-    $('#opt-console').onclick = () => { $('#menu').hidden = true; call('open_console'); };
+    $('#btn-hub').onclick = $('#opt-console').onclick = async () => {
+      $('#menu').hidden = true;
+      if (!await call('open_console')) window.alert('Tobi Hub could not start. Check that Streamlit is installed and try again.');
+    };
     $('#opt-new').onclick = () => { $('#menu').hidden = true; call('new_chat'); stream.innerHTML = ''; state.lastWho = state.lastRow = null; greet(); };
 
     const info = (await call('info')) || { name: 'Tobi', model: '', logo: '' };
     state.logo = info.logo || ''; if (info.side) { state.side = info.side; $('#app').dataset.side = info.side; }
     if (state.logo) { $('#logo').src = state.logo; }
+    $('#opt-live').checked = !!info.live;
     $('#opt-autopilot').checked = !!info.autopilot; $('#opt-readonly').checked = !!info.readOnly;
     $('#btn-pin').classList.toggle('on', info.pinned !== false);          // the chat stays on top by default
     $('#status').title = info.model || '';
@@ -430,7 +449,7 @@
     addSys('Picked up where we left off · New chat starts fresh');
   }
 
-  const SUGGEST = ['My computer is slow', 'My printer is not printing', 'Open YouTube in Chrome', 'Install 7-Zip', 'How do I connect to the VPN?', 'I forgot my password'];
+  const SUGGEST = ['My computer is slow', 'My printer is not printing', 'Check meeting readiness', 'What changed since yesterday?', 'Show my tickets', 'How do I connect to the VPN?', 'I forgot my password'];
   function greet() {
     const h = new Date().getHours();
     addSys('Today');

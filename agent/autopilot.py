@@ -40,7 +40,7 @@ def _window_key(tool: str, args: dict) -> str:
 
 def _ui_granted(granted: list, tool: str, args: dict) -> bool:
     key = _window_key(tool, args)
-    return tool in UI_TOOLS and bool(key) and any(g in key or key in g for g in granted)
+    return tool in UI_TOOLS and bool(key) and key in granted
 
 
 def _emit(text: str, tool: str | None = None, image: str | None = None) -> None:
@@ -150,7 +150,7 @@ def think_node(state: dict) -> dict:
             text += "\n\n**What I did:**\n" + "\n".join(f"- {a}" for a in actions)
         return {"auto_next": "final", "outcome": "done" if actions else "no_action",
                 "proposal": {"diagnosis": text, "fix": None}}
-    if d["risk"] != R0 and _ui_granted(state.get("auto_ui_windows") or [], d["tool"], d["args"]):
+    if d["risk"] != R0 and not any(h.get("domain") or h.get("tool") not in UI_TOOLS | {"open_application"} for h in history) and _ui_granted(state.get("auto_ui_windows") or [], d["tool"], d["args"]):
         _emit(f"Continuing in the window you already approved: {describe(d['tool'], d['args'])[0]}", d["tool"])
         return {"auto_pending": d, "auto_next": "run", "auto_approved": True}
     return {"auto_pending": d, "auto_next": "run" if d["risk"] == R0 else "approve"}

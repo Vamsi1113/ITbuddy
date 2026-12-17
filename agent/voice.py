@@ -15,7 +15,7 @@ _KEEP_CASE = re.compile(r"^([A-Z]{2,}|[A-Z][a-z]*[A-Z]|[A-Z]\w*\.\w+)")      # "
 
 # imperative first word -> past tense, for "Done! Saved ..." lines
 _PAST = {"save": "Saved", "open": "Opened", "close": "Closed", "clear": "Cleared", "delete": "Deleted", "install": "Installed",
-         "print": "Printed", "make": "Made", "set": "Set", "switch": "Switched", "restart": "Restarted", "raise": "Raised",
+         "print": "Printed", "add": "Added", "make": "Made", "set": "Set", "switch": "Switched", "restart": "Restarted", "raise": "Raised",
          "remember": "Remembered", "record": "Recorded", "take": "Took", "flush": "Flushed", "empty": "Emptied",
          "fix": "Fixed", "send": "Sent", "write": "Wrote", "create": "Created", "turn": "Turned", "run": "Ran",
          "start": "Started", "add": "Added", "remove": "Removed", "clean": "Cleaned", "search": "Searched",

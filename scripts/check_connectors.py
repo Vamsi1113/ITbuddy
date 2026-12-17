@@ -34,8 +34,7 @@ def check_servicenow() -> None:
         rows = servicenow.PROVIDER.list_open()
         line(True, f"signed in to {servicenow._base()}; {len(rows)} open incident(s) for you")
         caller = servicenow._caller_id(itsm.requester_email())
-        line(bool(caller), f"tickets will be raised for: {itsm.requester_email() or '(service account)'}"
-             + ("" if caller else " (not found in ServiceNow: the service account is used)"))
+        line(bool(caller), "ServiceNow verified the requester identity")
     except itsm.ItsmError as e:
         line(False, str(e))
 

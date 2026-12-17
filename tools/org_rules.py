@@ -92,11 +92,13 @@ def judge_printer(entry: dict, installed: list[dict], groups: list[str], floor: 
         blockers.append(f"it does not accept .{facts['ext']} files (accepted: {', '.join(accepts)})")
     maxp = entry.get("max_pages")
     if maxp and facts.get("pages") and facts["pages"] > int(maxp):
-        reasons.append(f"{facts['pages']} pages is over its {maxp}-page limit: your manager must approve it first")
+        blockers.append(f"{facts['pages']} pages exceeds the {maxp}-page limit. Please contact your manager.")
+    elif maxp and facts.get("found") and not facts.get("pages"):
+        blockers.append("I couldn't verify the page count. Please check with IT before printing.")
     if entry.get("secure_release"):
         reasons.append("secure release: tap your badge at the printer to collect it")
     if entry.get("approval"):
-        reasons.append(str(entry["approval"]))
+        blockers.append(str(entry["approval"]))
     if blockers:
         status = "not_allowed"
     elif local is None:

@@ -29,7 +29,11 @@ def start(graph, request: str, on_status=None, task_id: str | None = None, mode:
     history: the earlier turns of this chat ([{"role": "user"|"assistant", "text"}]), so follow-ups are understood.
     followup: set for a clicked option, "exact" (a complete request) or "choice" (an answer to Tobi's question)."""
     task_id = task_id or new_task_id()
-    payload = {"task_id": task_id, "request": request, **({"mode": mode} if mode else {}),
+    # LangGraph can persist the input before the first node runs.
+    from safety.redact import redact
+    request, found = redact(request)
+    history = [{**turn, "text": redact(turn.get("text", ""))[0]} for turn in history or []]
+    payload = {"task_id": task_id, "request": request, "secret_found": found, **({"mode": mode} if mode else {}),
                **({"history": list(history)} if history else {}), **({"followup": followup} if followup else {})}
     return _drive(graph, payload, task_id, on_status)
 

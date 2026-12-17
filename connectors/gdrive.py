@@ -690,6 +690,8 @@ def _permission(email: str) -> tuple[dict, str]:
         return {"type": "user", "role": "reader", "emailAddress": email}, f"{email} (view only)"
     scope = str(_settings().get("link_scope") or "anyone").lower()
     domain = str(_settings().get("domain") or os.environ.get("GOOGLE_DRIVE_DOMAIN") or "").strip()
+    if scope == "domain" and not domain:
+        raise DriveError("Set the organisation's sharing domain or specify one recipient.")
     if scope == "domain" and domain:
         return {"type": "domain", "role": "reader", "domain": domain, "allowFileDiscovery": False}, \
             f"anyone at {domain} with the link (view only)"

@@ -7,11 +7,12 @@ an ITSM connector is ready, raises the same ticket there:
     Jira Service Management       connectors/jira_sm.py      (free plan: up to 3 agents, no time limit)
 
 config.yaml `tickets.backend` picks one ("auto" = the first ready one in `tickets.order`, else only the built-in desk).
-Every provider answers the same five calls, so the agents never care which platform is behind a ticket:
+Every provider answers the same six calls, so the agents never care which platform is behind a ticket:
 
     create(title, description, priority, category, requester, work_notes) -> {"ref", "url", "status"}
     get(ref)          -> {"ref", "title", "status", "priority", "updated", "url", "resolved", "comments": [...]}
     comment(ref, text) -> {"ok": True}
+    list_history(limit) -> recent requests owned by this user, including closed tickets
     list_open()       -> [{"ref", "title", "status", "priority", "url"}]
     owns(ref)         -> True when the reference looks like one of this platform's tickets
 
@@ -40,6 +41,10 @@ class ItsmError(Exception):
     """The platform answered with an error, or could not be reached. The message is safe to show the user."""
 
 
+class DeliveryUnknown(ItsmError):
+    """A write may have reached the provider. Do not replay it automatically."""
+
+
 PROVIDERS: dict = {}
 
 
@@ -66,6 +71,8 @@ def active():
 
 def owner_of(ref: str):
     """The ready provider whose ticket numbers look like `ref` (INC0010023 is ServiceNow, IT-12 is Jira)."""
+    if str(cfg("tickets", "backend", default="auto")).strip().lower() == "local":
+        return None
     for p in PROVIDERS.values():
         if ready(p.id) and p.owns(ref):
             return p
@@ -73,20 +80,26 @@ def owner_of(ref: str):
 
 
 def call(method: str, url: str, *, what: str, **kw) -> requests.Response:
-    """One HTTP call with a clear error. Retries once on a network blip or a 429/5xx from the platform."""
+    """Only retry safe reads. Retrying a timed-out POST can duplicate a request or reply."""
+    retry = method.upper() == "GET"
+    timeout = kw.pop("timeout", 9)
     for attempt in range(2):
         try:
-            r = requests.request(method, url, timeout=kw.pop("timeout", 25), **kw)
+            r = requests.request(method, url, timeout=timeout, **kw)
         except requests.RequestException as e:
-            if attempt == 0:
+            if retry and attempt == 0:
                 time.sleep(1.5)
                 continue
+            if not retry and not isinstance(e, requests.ConnectTimeout):
+                raise DeliveryUnknown(f"Could not confirm delivery to {what}. Check the portal before retrying.") from e
             raise ItsmError(f"Could not reach {what} ({type(e).__name__})") from e
-        if r.status_code in (429, 502, 503, 504) and attempt == 0:
+        if retry and r.status_code in (429, 502, 503, 504) and attempt == 0:
             time.sleep(min(float(r.headers.get("Retry-After") or 2), 10))
             continue
         if r.status_code in (401, 403):
             raise ItsmError(f"{what} refused the sign-in ({r.status_code}). Check the account and password/token in .env.")
+        if not retry and (r.status_code >= 500 or r.status_code == 408):
+            raise DeliveryUnknown(f"Could not confirm delivery to {what}. Check the portal before retrying.")
         if r.status_code >= 400:
             raise ItsmError(f"{what} said {r.status_code}: {_short_error(r)}")
         return r
@@ -184,6 +197,8 @@ class Watcher:
         """One round: send tickets that could not reach the platform yet, then look for news on the open ones."""
         from tools import tickets
         out = []
+        if str(cfg("tickets", "backend", default="auto")).strip().lower() == "local":
+            return []
         tickets.sync_pending()
         for row in tickets.open_external():
             p = PROVIDERS.get(row["external_system"])

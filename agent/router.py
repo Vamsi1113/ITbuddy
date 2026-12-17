@@ -76,6 +76,32 @@ _HOW_ANYWHERE = re.compile(r"(?<!\w)how\s+(?:do|can|could|to|should|would)(?!\w)
 
 
 # The ticket desk's own requests (also what the "Raise a ticket" and "Check ticket status" buttons send).
+_LIST_REQUEST = re.compile(
+    r"\s*(?:please\s+)?(?:(?:list|show|check|find)(?:\s+me)?\s+)?(?:all\s+)?my\s+"
+    r"(?:(open|active|closed|resolved|completed|past)\s+)?(?:tickets|requests|incidents|issues)(?:\s+history)?[?.! ]*", re.I)
+_TICKET_REF = r"(?:[a-z][a-z0-9]{1,9}-\d{1,12}|inc\d{5,10})"
+
+
+def ticket_query(request: str) -> dict | None:
+    """Route explicit desk actions without asking a model to rewrite references or replies."""
+    draft = re.fullmatch(r"raise a ticket for IT(?: about this)?:\s*(.+)", request.strip(), re.I | re.S)
+    if draft and draft.group(1).strip():
+        description = draft.group(1).strip()
+        return {"action": "create", "title": " ".join(description.split())[:120], "summary": description[:800],
+                "category": "incident", "priority": "P3"}
+    match = _LIST_REQUEST.fullmatch(request)
+    if match:
+        group = (match.group(1) or "").lower()
+        return {"action": "list", "filter": ("open" if group in ("open", "active") else "resolved" if group else "all")}
+    match = re.fullmatch(rf"\s*(?:(?:what is the )?status of (?:ticket )?)?({_TICKET_REF})[?.! ]*", request, re.I)
+    if match:
+        return {"action": "status", "ticket": match.group(1).upper()}
+    match = re.fullmatch(rf"\s*add to ticket ({_TICKET_REF}):\s*(.+)", request, re.I | re.S)
+    if match and match.group(2).strip():
+        return {"action": "comment", "ticket": match.group(1).upper(), "summary": match.group(2).strip()[:1500]}
+    return None
+
+
 _TICKET_DESK = re.compile(r"^\s*(?:raise\s+a\s+ticket\s+for\s+it(?!\w)|show\s+(?:me\s+)?my\s+tickets(?!\w)|"
                           r"(?:what\s+is\s+the\s+)?status\s+of\s+(?:ticket\s+)?(?:[a-z][a-z0-9]{1,9}-\d+|inc\d{5,10}))|"
                           r"(?<!\w)(?:inc\d{5,10}|itb-\d+)(?!\w)|"
@@ -87,7 +113,7 @@ _DRIVE = re.compile(r"(?<!\w)(google\s*drive|g\s*drive|gdrive|g-drive|(?:on|in|f
 
 def fast_route(request: str) -> dict | None:
     """Obvious requests are routed in Python, so a small model cannot send "open YouTube" to the knowledge base."""
-    if _TICKET_DESK.match(request):                       # first: the ticket's description may mention anything
+    if ticket_query(request) or _TICKET_DESK.match(request):                       # first: the ticket's description may mention anything
         return {"agent": "it_request", "question": ""}
     if close_target(request):
         return {"agent": "performance", "question": ""}

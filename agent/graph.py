@@ -13,7 +13,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from agent import desktop_requests, autopilot, basis, choices, live, memory, router, specialists, voice
+from agent import capabilities, desktop_requests, support, autopilot, basis, choices, live, memory, router, specialists, voice
 from agent.llm import ModelError
 from agent.specialists import COMPUTER_USE, DOMAINS, LABELS
 from appconfig import cfg, data_path
@@ -83,21 +83,35 @@ def _run(runner: ToolRunner, tool: str, args: dict | None = None, approved: bool
     return result
 
 
-def _open_ticket(state: State, title: str, summary: str, category: str = "incident", priority: str = "P3") -> dict:
-    """Open a ticket with the full context package, so the user never has to repeat themselves."""
-    notes = []
-    for key, out in (state.get("diagnostics") or {}).items():
-        notes.append(f"{key}: {json.dumps(out, default=str)[:400]}")
-    proposal = state.get("proposal") or {}
-    if proposal.get("summary"):
-        notes.append(f"Fix proposed: {proposal['summary']} (decision: {state.get('decision', 'n/a')})")
-    for r in state.get("fix_results") or []:
-        notes.append(f"Fix result: {json.dumps(r, default=str)[:300]}")
-    ticket = tickets.create_ticket(title, summary, category=category, priority=priority,
-                                   task_id=state["task_id"], work_notes="\n".join(notes))
-    audit.log_event(state["task_id"], "ticket", agent=state.get("agent"), detail=ticket)
-    _emit(state.get("agent"), f"Opened ticket {ticket['ref']} for IT")
-    return ticket
+def _ticket_proposal(state, title, summary, category="incident", priority="P3",
+                     diagnosis="I've prepared a draft for you to review."):
+    from connectors import itsm
+    provider = itsm.active()
+    where = provider.name if provider else "Tobi Hub on this computer"
+    notes = [f"{name}: {json.dumps(out, default=str, ensure_ascii=False)[:240]}"
+             for name, out in (state.get("diagnostics") or {}).items()]
+    args = {"title": redact(title)[0][:120], "summary": redact(summary)[0][:800],
+            "priority": priority, "category": category, "backend": provider.id if provider else "local",
+            "work_notes": redact("\n".join(notes))[0][:1200]}
+    label = f"Create a {priority} ticket in {where}"
+    preview = f"{args['title']}\n\n{args['summary']}"
+    if args["work_notes"]:
+        preview += "\n\nChecks I will include\n" + args["work_notes"]
+    if not provider:
+        preview += "\n\nOnly saved here. This won't reach your IT team."
+    return {"fix": "raise_ticket", "summary": label, "risk": policy.R1, "diagnosis": diagnosis,
+            "what_changes": preview, "steps": [{"domain": "it_request", "tool": "raise_ticket",
+                                                "args": args, "label": label}]}
+
+
+def _open_ticket(state, runner):
+    step = state["proposal"]["steps"][0]
+    runner.agent = "it_request"
+    result = _run(runner, step["tool"], step["args"], approved=state.get("decision") == "approved")
+    if not result.get("ok") or not result.get("ref"):
+        return {"outcome": "error", "error": "I couldn’t confirm the ticket. Check Tobi Hub before trying again."}
+    audit.log_event(state["task_id"], "ticket", agent=state.get("agent"), detail=result)
+    return {"ticket": result, "outcome": "escalated", "tool_calls": runner.calls_made}
 
 
 # ---------------------------------------------------------------------------
@@ -137,12 +151,46 @@ def _worth_understanding(request: str) -> bool:
 def route_node(state: State) -> dict:
     task_id = state["task_id"]
     request, secret_found = redact(state["request"])
+    secret_found = secret_found or state.get("secret_found", False)
     original = request
     history = state.get("history") or []
     followup = state.get("followup")
+    # Answer capability questions before a rewrite or Autopilot can propose an action.
+    reply = capabilities.reply(request, history)
+    from agent import operations
+    review = operations.match(request) if not (reply or secret_found) else None
+    if not reply and not review and capabilities.asks_about_features(request):
+        reply = capabilities.describe(request)
+    if reply:
+        audit.start_task(task_id, request)
+        audit.log_event(task_id, "route", agent="none", detail="Tobi capabilities")
+        return {"agent": "none", "outcome": "chat", "question": reply, "choices": [],
+                "original_request": original, "secret_found": secret_found, "tool_calls": 0}
+    desk_query = router.ticket_query(request)
+    if review and not desk_query:
+        audit.start_task(task_id, request)
+        audit.log_event(task_id, "route", agent="howto", detail={"operations": review})
+        message, options = operations.chat(review, request)
+        return {"agent": "howto", "outcome": "chat", "question": message, "choices": options,
+                "original_request": original, "tool_calls": 0}
+    quick_help = support.intent(request) if not (desk_query or policy.sensitive_reason(request)) else ""
+    if quick_help == "again" and not history and request.lower().strip() in ("its not working", "it's not working", "it is not working"):
+        quick_help = ""
+    if quick_help:
+        audit.start_task(task_id, request)
+        audit.log_event(task_id, "route", agent="support", detail=quick_help)
+        base = {"tool_calls": 0, "original_request": request, "secret_found": secret_found}
+        if quick_help == "undo":
+            proposal = support.undo_proposal()
+            if proposal:
+                return {**base, "agent": "settings", "proposal": proposal}
+            return {**base, **support.reply("I couldn't confirm a recent setting I can safely restore.", [])}
+        if quick_help in ("meeting", "changes"):
+            return {**base, **support.inspect(quick_help, task_id, _emit)}
+        return {**base, **support.followup(quick_help, history)}
     # Keep a concrete app target through follow-ups, even when Autopilot is enabled.
     app_task = None
-    if not policy.sensitive_reason(original):
+    if not desk_query and not policy.sensitive_reason(original):
         app_task = desktop_requests.pick(request, history)
         if not app_task and followup != "choice" and (COMPUTER_USE._CLOSE.match(request) or COMPUTER_USE._OPEN.match(request)):
             picked = COMPUTER_USE.quick_pick(request)
@@ -150,10 +198,11 @@ def route_node(state: State) -> dict:
                 app_task = picked
     answers_tobi = followup == "choice" and bool(history)                 # a clicked answer to Tobi's own question
     understood, ask = "", ""
-    if not app_task and followup != "exact" and (answers_tobi or memory.needs_context(request, history) or _worth_understanding(request)):
+    if (not app_task and not desk_query and not policy.sensitive_reason(original) and followup != "exact"
+            and (answers_tobi or memory.needs_context(request, history) or _worth_understanding(request))):
         # a follow-up ("close the biggest one"), or a message that needs working out ("pc v slow wen teams open"):
         # make it one clear, complete request, using the earlier conversation
-        _emit(None, "Reading the earlier conversation" if history else "Working out what you need")
+        _emit(None, "Reading the earlier conversation" if history else "I’m reading your message")
         got = memory.understand(request, history, force=answers_tobi)
         request, more_secrets = redact(got["request"])
         secret_found = secret_found or more_secrets
@@ -183,16 +232,19 @@ def route_node(state: State) -> dict:
     if sensitive:
         category, why = sensitive
         audit.log_event(task_id, "route", agent="it_request", detail=f"R3 request, not executed: {why}")
-        ticket = _open_ticket({**state, **base, "agent": "it_request"}, request[:100],
-                              f"{request}\n\nNot done by Tobi: {why}.", category, "P3")
-        return {**base, "agent": "it_request", "outcome": "escalated", "ticket": ticket, "error": why}
+        proposal = _ticket_proposal(base, request[:100], f"{request}\n\nI didn't perform this change. {why}.",
+                                    category, diagnosis=f"I can't do that myself. {why}.")
+        return {**base, "agent": "it_request", "proposal": proposal}
+    if router.ticket_query(request):
+        audit.log_event(task_id, "route", agent="it_request", detail="ticket desk")
+        return {**base, "agent": "it_request"}
     if app_task:
         audit.log_event(task_id, "route", agent="computer_use", detail=app_task)
         return {**base, "agent": "computer_use", "cu_choice": app_task}
     if state.get("mode") == "autopilot":
         _emit("autopilot", "Autopilot mode: working it out step by step")
         return {**base, "agent": "autopilot"}
-    _emit(None, "Router is choosing a specialist")
+    _emit(None, "I’m checking where to start")
     try:
         choice = router.route(request)
     except ModelError as e:
@@ -220,7 +272,7 @@ def route_node(state: State) -> dict:
             return {**base, "agent": "autopilot"}
         _emit("computer_use", f"Routed to the {LABELS['computer_use']} agent")
         return {**base, "agent": "computer_use", "cu_choice": picked}
-    _emit(choice["agent"], f"Routed to the {LABELS[choice['agent']]} agent")
+    _emit(choice["agent"], f"I’ll check {LABELS[choice['agent']].lower()} first")
     return {**base, "agent": choice["agent"]}
 
 
@@ -293,7 +345,7 @@ def _explain_slowness(state: State) -> dict:
 def _diagnose(state: State, domain) -> dict:
     agent = domain.name
     runner = _runner(state)
-    _emit(agent, "Choosing which checks to run")
+    _emit(agent, "I’m choosing the checks that fit this problem")
     steps = specialists.plan(domain, state["request"])
     audit.log_event(state["task_id"], "plan", agent=agent, detail=steps)
     diagnostics = {}
@@ -316,7 +368,7 @@ def _diagnose(state: State, domain) -> dict:
         if general and not specialists.kb_found_something(diagnostics):
             proposal = None                       # nothing in the knowledge base: skip straight to general knowledge
         else:
-            _emit(agent, "Writing the answer (the local model can take a minute)")
+            _emit(agent, "I’m putting the findings together")
             proposal = specialists.answer(domain, state["request"], diagnostics)
             if general and not proposal.get("fix") and specialists.kb_missed(proposal["diagnosis"]):
                 proposal = None                   # the articles found do not answer this question
@@ -361,27 +413,36 @@ def _diagnose_printing(state: State) -> dict:
 
 def _service_desk(state: State) -> dict:
     _emit("it_request", "Reading the request")
-    choice = specialists.intake(state["request"])
+    choice = router.ticket_query(state["request"]) or specialists.intake(state["request"])
     audit.log_event(state["task_id"], "proposal", agent="it_request", detail=choice)
     runner = _runner(state)
     if choice["action"] == "create":
-        ticket = _open_ticket(state, choice["title"], choice["summary"], choice["category"], choice["priority"])
-        return {"ticket": ticket, "outcome": "escalated",
-                "proposal": {"diagnosis": f"I understood your request as: {choice['summary']}", "fix": "escalate"}}
+        return {"proposal": _ticket_proposal(state, choice["title"], choice["summary"],
+                                             choice["category"], choice["priority"])}
     if choice["action"] == "comment":
-        out = _run(runner, "add_ticket_comment", {"ticket": choice["ticket"], "comment": choice["summary"]}, approved=True)
-        text = (f"Added to **{out['ref']}**{' in ' + out['system'] if out.get('system') else ''}: \"{choice['summary']}\". "
-                "IT will see it there." if out.get("ok") else out.get("error", "I could not add that to the ticket."))
+        ref = choice["ticket"].upper()
+        comment = redact(choice["summary"])[0]
+        label = f"Add a comment to {ref}"
+        return {"proposal": {"fix": "add_ticket_comment", "risk": policy.R1, "summary": label,
+                "diagnosis": f"Here's my draft for {ref}.", "what_changes": comment,
+                "steps": [{"tool": "add_ticket_comment", "args": {"ticket": ref, "comment": comment},
+                           "label": label}]}}
     elif choice["action"] == "status":
         out = _run(runner, "get_ticket", {"ticket": choice["ticket"]})
         text = _status_text(out)
     else:
-        out = _run(runner, "list_my_tickets")
+        out = _run(runner, "list_my_tickets", {"status": choice.get("filter", "all")})
         rows = out.get("tickets", [])
-        text = ("You have no tickets yet." if not rows else "Your most recent tickets:\n\n" + "\n".join(
+        text = ("I didn’t find any matching tickets in the available sources." if not rows else "Your most recent tickets:\n\n" + "\n".join(
             f"- **{t['ref']}** {t['title']} — {t['status']}" + (f", {t['priority']}" if t.get("priority") else "")
             + (f", opened {t['created']}" if t.get("created") else "") + (f" · {t['system']}" if t.get("system") else "")
             for t in rows))
+        if out.get("count", 0) > len(rows):
+            text += "\n\nOpen Tobi Hub to see more."
+        if out.get("unavailable"):
+            text += "\n\nI couldn’t refresh " + ", ".join(out["unavailable"]) + ". Saved copies may be outdated."
+        if not out.get("ok"):
+            text = "I couldn’t load your tickets. Try refreshing Tobi Hub."
     return {"diagnostics": {"tickets": out}, "tool_calls": runner.calls_made, "outcome": "no_action",
             "proposal": {"diagnosis": text, "fix": None}}
 
@@ -389,6 +450,8 @@ def _service_desk(state: State) -> dict:
 def _status_text(out: dict) -> str:
     if not out.get("ok"):
         return out.get("error", "I could not find that ticket.")
+    if out.get("truncated"):
+        return "That ticket has a long history. Open Tobi Hub to see the details."
     where = f" in {out['system']}" if out.get("system") else ""
     opened = f", opened {out['created']}" if out.get("created") else ""
     text = f"Ticket **{out['ref']}**{where} \"{out['title']}\" is **{out['status']}** (priority {out['priority'] or 'not set'}{opened})."
@@ -545,7 +608,13 @@ def _diagnose_computer_use(state: State) -> dict:
 
 def gate_node(state: State) -> dict:
     """Policy gate: Python checks tier, allow-lists, read-only mode and the tool budget before anything pauses or runs."""
-    steps = state["proposal"]["steps"]
+    proposal = state["proposal"]
+    if proposal["fix"] == "escalate":
+        proposal = _ticket_proposal(state, state["request"][:100],
+                                    f"{state['request']}\n\n{proposal['diagnosis']}",
+                                    "security" if state["agent"] == "security" else "incident",
+                                    diagnosis=proposal["diagnosis"])
+    steps = proposal["steps"]
     try:
         for step in steps:
             step["args"] = policy.check_step(step.get("domain") or state["agent"], step["tool"], step["args"])
@@ -555,8 +624,8 @@ def gate_node(state: State) -> dict:
     except PolicyError as e:
         audit.log_event(state["task_id"], "blocked", agent=state["agent"], detail=str(e))
         return {"outcome": "refused", "error": str(e)}
-    _emit(state["agent"], "Waiting for your approval")
-    return {}
+    _emit(state["agent"], "Please review this before I continue")
+    return {"proposal": proposal}
 
 
 def approval_node(state: State) -> dict:
@@ -580,12 +649,24 @@ def approval_node(state: State) -> dict:
 
 
 def execute_node(state: State) -> dict:
-    if state["proposal"]["fix"] == "escalate":   # the approved action is "open a ticket"
-        ticket = _open_ticket(state, state["request"][:100],
-                              f"{state['request']}\n\nTobi's finding: {state['proposal']['diagnosis']}",
-                              "security" if state["agent"] == "security" else "incident")
-        return {"ticket": ticket, "outcome": "escalated"}
     runner = _runner(state)
+    if state["proposal"].get("expected") and support.undo_proposal() != state["proposal"]:
+        return {"outcome": "refused", "error": "The saved preference has changed. Please check it again."}
+    if state.get("decision") != "approved":
+        return {"outcome": "refused", "error": "I need your approval."}
+    try:
+        if state["proposal"]["fix"] == "raise_ticket":
+            return _open_ticket(state, runner)
+        if state["proposal"]["fix"] == "add_ticket_comment":
+            step = state["proposal"]["steps"][0]
+            out = _run(runner, step["tool"], step["args"], approved=True)
+            if not out.get("ok"):
+                return {"outcome": "error", "error": out.get("error", "I couldn't add that comment.")}
+            where = out.get("system") or "Tobi Hub on this computer"
+            return {"outcome": "done", "tool_calls": runner.calls_made,
+                    "proposal": {"fix": None, "summary": f"Add your comment to {out['ref']} in {where}"}}
+    except PolicyError as exc:
+        return {"outcome": "refused", "error": str(exc)}
     results = []
     before = None
     if _guide_spec(state["proposal"]) and any(s.get("tool") in _OPENERS for s in state["proposal"]["steps"]):
@@ -627,20 +708,25 @@ def verify_node(state: State) -> dict:
     audit.log_event(state["task_id"], "result", agent=agent, detail=v)
     if v["fixed"] and agent == "computer_use":
         v["comparison"] = []          # a simple task that worked: a one-line "Done!", no Before/After table
-    simple = v["fixed"] and proposal.get("verify") == "steps_ok"     # "opened X": done, but nothing to verify
+    simple = v["fixed"] and (proposal.get("verify") == "steps_ok" or v.get("action_only"))     # "opened X": done, but nothing to verify
     out = {"comparison": v["comparison"], "verify_note": v["note"],
            "outcome": "done" if simple else "fixed" if v["fixed"] else "not_fixed", "tool_calls": runner.calls_made}
-    if not v["fixed"] and agent != "computer_use":       # a computer task that did not work is not an IT incident
-        merged = {**state, **out}
-        out["ticket"] = _open_ticket(merged, state["request"][:100],
-                                     f"{state['request']}\n\nTobi tried: {state['proposal'].get('summary')}. "
-                                     f"Result: {v['note']}", "incident", "P3")
+    # A failed fix is not permission to submit a second action. Offer a reviewed handoff.
     return out
 
 
 def _ticket_line(ticket: dict | None) -> str:
     if not ticket:
         return ""
+    if not ticket.get("system"):
+        return (f"I saved **{ticket['ref']}** in Tobi Hub on this computer. "
+                "Your IT team hasn't received it because no ticket service is connected.")
+    if ticket.get("delivery_unknown"):
+        return (f"I saved **{ticket['ref']}** here. I couldn’t confirm delivery to {ticket['system']}. "
+                "Check the portal before trying again. I won’t automatically send another copy.")
+    if ticket.get("sync_error"):
+        return (f"I saved **{ticket['ref']}** here. {ticket['system']} isn’t accepting the request yet. "
+                "I’ll send it there automatically when the desktop watcher can reach the service.")
     where = f" in {ticket['system']}" if ticket.get("system") and not ticket.get("sync_error") else ""
     link = f" ([open it]({ticket['url']}))" if ticket.get("url") else ""
     line = (f"I opened ticket **{ticket['ref']}**{where} (priority {ticket['priority']}){link} for the IT team with "
@@ -648,9 +734,6 @@ def _ticket_line(ticket: dict | None) -> str:
     if ticket.get("system") and not ticket.get("sync_error"):
         line += ", and I'll tell you here when IT updates it or replies"
     line += "."
-    if ticket.get("sync_error"):
-        line += (f" {ticket['system']} could not be reached just now, so it is saved here and I'll send it there "
-                 "automatically as soon as it answers.")
     return line
 
 
@@ -673,7 +756,8 @@ def report_node(state: State) -> dict:
         parts.append(f"I can't do this myself. {state.get('error')}.")
         parts.append(_ticket_line(ticket))
     elif outcome == "escalated":
-        parts.append(proposal.get("diagnosis", ""))
+        if proposal.get("fix") != "raise_ticket":
+            parts.append(proposal.get("diagnosis", ""))
         parts.append(_ticket_line(ticket))
     elif outcome == "refused":
         parts.append(f"The safety policy blocked this action: {state.get('error')} Nothing was changed.")
@@ -684,7 +768,7 @@ def report_node(state: State) -> dict:
                      "I did not understand that as an IT request. Tell me what is wrong with your computer, "
                      "account, network, printer or software, or ask me how to do something.")
     elif outcome == "error":
-        parts.append(f"I had to stop: {state.get('error')} Nothing was changed.")
+        parts.append(f"I had to stop: {state.get('error')}")
     else:
         if outcome == "rejected" and proposal.get("offer"):
             parts.append("No problem! Just ask if you need anything else.")
@@ -729,6 +813,13 @@ def report_node(state: State) -> dict:
             options, shown = choices.build(state, outcome, report)
     except Exception:                  # the buttons are an extra: they must never break an answer
         options, shown = [], ""
+    if outcome in ("fixed", "done") and agent in ("devices", "performance", "network", "storage", "settings") and not _guide_spec(proposal):
+        options = [choices.send("That fixed it", "That fixed it"), choices.send("Still stuck", "Still not working")]
+        if proposal.get("fix") == "set_user_preference":
+            options.append(choices.send("Undo setting", "Undo last setting"))
+    if outcome == "not_fixed" and agent != "computer_use":
+        options = [choices.ticket(state["request"][:130] + " — " + (proposal.get("summary") or "")[:65] +
+                                  ". " + (state.get("verify_note") or "")[:95]), choices.send("What changed?", "What changed?")]
     shown = shown or report
     if state.get("secret_found"):
         warning = ("⚠️ Your message contained what looks like a password or key. I removed it before reading "
@@ -757,6 +848,8 @@ def _next_or_report(next_node: str):
 def _after_route(state: State) -> str:
     if state.get("outcome"):
         return "report"
+    if state.get("proposal"):
+        return "gate"
     return "auto_think" if state.get("agent") == "autopilot" else "diagnose"
 
 
@@ -779,7 +872,7 @@ def build_graph(checkpointer=None):
     g.add_node("auto_approval", autopilot.approval_node)
     g.add_node("auto_run", autopilot.run_node)
     g.add_edge(START, "route")
-    g.add_conditional_edges("route", _after_route, ["diagnose", "auto_think", "report"])
+    g.add_conditional_edges("route", _after_route, ["diagnose", "auto_think", "gate", "report"])
     g.add_conditional_edges("auto_think", _after_think, ["auto_run", "auto_approval", "report"])
     g.add_conditional_edges("auto_approval", lambda s: "auto_run" if s.get("auto_approved") else "auto_think",
                             ["auto_run", "auto_think"])

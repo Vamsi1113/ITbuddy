@@ -21,7 +21,7 @@ from agent.specialists import DOMAINS
 from appconfig import cfg
 from connectors.base import CONNECTORS
 from safety import audit, policy
-from tools import tickets
+from hub_ui import render as hub_page
 from tools.registry import R0, TOOLS
 from ui_theme import apply_theme, card_header, section
 
@@ -42,11 +42,11 @@ apply_theme()
 OUTCOME_LABELS = {
     "fixed": "✅ Done and verified",
     "done": "✅ Done",
-    "not_fixed": "⚠️ Problem remains - ticket opened",
+    "not_fixed": "⚠️ Needs a follow-up",
     "rejected": "🚫 Change rejected - nothing changed",
     "refused": "⛔ Blocked by the safety policy",
     "no_action": "ℹ️ Answered - nothing changed",
-    "escalated": "🎫 Ticket opened for IT",
+    "escalated": "🎫 Ticket saved",
     "unsupported": "❓ I need more detail",
     "chat": "💬 Tobi",
     "error": "❌ Stopped with an error",
@@ -59,7 +59,7 @@ EXAMPLE_GROUPS = (
      ("My computer is very slow.", "My C drive is almost full.", "Wi-Fi is connected but websites do not open.",
       "I forgot my password.")),
     ("Find something out", "Answers come from your own knowledge base, with the source.",
-     ("How do I connect to the VPN?", "Is Zoom installed on this computer?", "Which apps crashed this week?",
+     ("How do I connect to the VPN?", "Check meeting readiness", "What changed since yesterday?",
       "Is developer mode on or off in my settings?")),
     ("Get something done", "Every change waits for your approval.",
      ("Open YouTube in Chrome.", "Search for HeyGen and open its website.", "Install 7-Zip.",
@@ -104,7 +104,7 @@ def feed_icon(event: dict) -> str:
 def render_dock(ph) -> None:
     """The Live view panel docked at the bottom of the chat page: latest screenshot + a timeline of steps."""
     feed = st.session_state.get("live_feed") or []
-    if not feed or not st.session_state.get("live_view", True):
+    if not feed or not st.session_state.get("live_view", False):
         ph.empty()
         return
     running = st.session_state.get("live_running", False)
@@ -176,6 +176,10 @@ def render_message(msg: dict, index: int) -> None:
         st.markdown((msg.get("chat_text") if latest and msg.get("choices") else None) or msg["content"])
         if latest and msg.get("choices"):
             for i, c in enumerate(msg["choices"]):          # the suggested next steps, as buttons
+                if c.get("review"):
+                    st.button(c["label"], key=f"opt{index}_{i}", on_click=_open_review, args=(c["review"],),
+                              disabled=bool(st.session_state.get("pending")))
+                    continue
                 if c.get("send") and st.button(c["label"], key=f"opt{index}_{i}", help=c.get("hint") or None):
                     st.session_state.queued_prompt = c["send"]
                     st.session_state.queued_followup = c.get("followup")
@@ -296,36 +300,6 @@ def chat_page() -> None:
                     get_graph(), prompt, cb, mode="autopilot" if st.session_state.get("autopilot") else None,
                     history=chat_history(), followup=followup), None, dock)
         finish(result, steps)
-        st.rerun()
-
-
-def tickets_page() -> None:
-    st.title("Tickets")
-    st.caption("Built-in ticket desk. Tobi opens a ticket, with its findings attached, whenever a request "
-               "needs IT staff or a fix did not work. An ITSM connector (ServiceNow, Jira) can replace it later.")
-    rows = tickets.all_tickets()
-    if not rows:
-        st.info("No tickets yet. Try: \"I need a new keyboard\" or \"Please reset my password\".")
-        return
-    st.dataframe(pd.DataFrame([{
-        "Ticket": tickets.ticket_ref(r["id"]), "Title": r["title"], "Category": r["category"].replace("_", " "),
-        "Priority": r["priority"], "Status": r["status"], "Opened": r["created"][:16].replace("T", " "),
-    } for r in rows]), hide_index=True, width="stretch")
-    choice = st.selectbox("Open a ticket", [r["id"] for r in rows],
-                          format_func=lambda i: next(f"{tickets.ticket_ref(r['id'])} - {r['title'][:60]}"
-                                                     for r in rows if r["id"] == i))
-    row = next(r for r in rows if r["id"] == choice)
-    st.markdown(f"**{tickets.ticket_ref(row['id'])}: {row['title']}**  \nRequester `{row['requester']}`, "
-                f"{row['category'].replace('_', ' ')}, priority {row['priority']}, {row['status']}")
-    st.markdown(f"**Summary**\n\n{row['summary']}")
-    if row.get("work_notes"):
-        with st.expander("Work notes from Tobi (diagnostics and steps tried)", expanded=False):
-            st.code(row["work_notes"], language=None)
-    statuses = ["open", "in_progress", "resolved", "closed"]
-    new = st.selectbox("Status (IT staff)", statuses, index=statuses.index(row["status"]), key=f"st{choice}")
-    if new != row["status"]:
-        tickets.set_status(choice, new)
-        tickets.add_work_note(choice, f"Status changed to {new} in the Tobi console")
         st.rerun()
 
 
@@ -457,11 +431,21 @@ def agents_page() -> None:
                      hide_index=True, width="stretch")
 
 
-PAGES = ["Chat", "Agents and connectors", "Tickets", "History"]
+PAGES = ["Chat", "Tobi Hub", "Agents and connectors", "History"]
+
+
+def _open_review(key):
+    from agent.operations import REVIEWS
+    if key in REVIEWS:
+        st.session_state.update(page="Tobi Hub", ops_review=key, ops_landing=True)
 
 
 def main() -> None:
     init_state()
+    if "page" not in st.session_state:
+        st.session_state.page = "Tobi Hub" if st.query_params.get("view") == "hub" else "Chat"
+        if st.session_state.page == "Tobi Hub":
+            _open_review(st.query_params.get("review"))
     with st.sidebar:
         st.markdown(brand_header(88, "Your IT support agent"), unsafe_allow_html=True)
         page = st.radio("Page", PAGES, key="page", label_visibility="collapsed")
@@ -469,7 +453,7 @@ def main() -> None:
         st.toggle("🧭 Autopilot mode", key="autopilot",
                   help="Send every request to the general agent, which plans and chains tools across all ready "
                        "connectors (files, PowerShell, web, mail, tickets ...). Changes still need your approval.")
-        st.toggle("📺 Live view", key="live_view", value=True,
+        st.toggle("📺 Live view", key="live_view", value=live.is_enabled(),
                   help="Shows a panel at the bottom of the chat with screenshots and a timeline of what the agent "
                        "does (browser, folders, files). Screenshots stay on this computer and are never sent to the model.")
         live.set_enabled(bool(st.session_state.get("live_view", True)))
@@ -481,14 +465,14 @@ def main() -> None:
         st.caption(f"Model: `{describe_model()}`")
         st.caption(f"Connectors ready: {len(ready)} of {len(CONNECTORS)}")
         st.caption("R0 read-only runs automatically. R1/R2 changes wait for your approval. "
-                   "R3 actions become a ticket for IT.")
+                   "I can draft a ticket for sensitive requests.")
         if st.button("New conversation", width="stretch", disabled=bool(st.session_state.pending)):
             st.session_state.messages = []
             st.rerun()
         st.markdown('<div class="ib-credit">Logo: <a href="https://pixabay.com/users/openclipart-vectors-30363/" '
                     'target="_blank">OpenClipart-Vectors</a> from <a href="https://pixabay.com/" target="_blank">Pixabay</a></div>',
                     unsafe_allow_html=True)
-    {"Chat": chat_page, "Agents and connectors": agents_page, "Tickets": tickets_page,
+    {"Chat": chat_page, "Agents and connectors": agents_page, "Tobi Hub": hub_page,
      "History": history_page}[page]()
 
 

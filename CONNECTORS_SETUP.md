@@ -24,8 +24,10 @@ Add `--ticket` to raise one test ticket, or `--sync` to pull the SharePoint and 
    ```
 
    In a real company, use a dedicated service account that has the `itil` role, not admin.
-3. Optional: set `TICKET_REQUESTER_EMAIL=you@company.com` so incidents are raised in your name. If ServiceNow doesn't
-   know that e-mail, the service account is used as the caller.
+3. Set `TICKET_REQUESTER_EMAIL=you@company.com` to the email on your ServiceNow user record. Otherwise
+   Tobi tries the configured requester or Windows sign-in. The connector must be able to verify exactly one
+   matching user and read its identifier and email. Reads are scoped to that caller. If lookup fails, Tobi
+   stops the request. The service account is never substituted as the caller.
 
 What to expect:
 
@@ -48,17 +50,27 @@ What to expect:
    - The service desk and request type are found automatically.
    - To choose them yourself, set `connectors.jira.service_desk` and `connectors.jira.request_type` in `config.yaml`.
 
-**If both platforms are set up:** `tickets.order` decides which one gets new tickets (ServiceNow first by default).
-Set `tickets.backend: jira` to force Jira.
+Use your own Jira account. The configured requester email or Windows sign-in, when present, must match
+`JIRA_EMAIL`. To show both services, use the same employee identity in both systems. Tobi requests owned Jira
+requests and verifies the reporter before fetching comments or posting a reply.
 
-## How tickets work once connected
+## How Tobi Hub connects
 
-- **Creating:** "Raise a ticket", the **Raise a ticket** button and the dead ends Tobi hits all create the ticket on
-  the platform. Its number (`INC0010023` or `IT-12`) and a link appear in the chat, and Tobi's findings are attached.
-- **Status:** "status of INC0010023" reads the ticket live, including who has it and IT's latest replies.
-- **Replying:** "add to my ticket that it works now" posts a comment on the ticket.
-- **Updates:** every 2 minutes (`tickets.watch_seconds`), Tobi checks your open tickets. A **Ticket update** message
-  appears in the chat when IT changes the status or writes to you.
+Select **Tobi Hub** in desktop chat. **Ticket sources** shows the missing configuration names or the last
+successful fetch. The Hub fetches up to 250 recent requests from each configured provider and combines them
+with tickets created here. A failed refresh keeps the previous results in the session and marks them as stale.
+**Refresh** checks again. Use **Import history** to review your own CSV export without live credentials.
+
+- `tickets.backend` controls new tickets. In `auto` mode the first ready provider in `tickets.order` receives
+  the approved ticket. Only one provider receives it. Explicit `jira` and `servicenow` choices still allow the Hub
+  to read both configured sources. `local` disables ticket desk sync. Disable the individual connector in
+  `config.yaml` as well to disable its direct tools.
+- A local-only draft is saved locally after approval. Connecting a service later does not upload old local tickets.
+- Try “show my open tickets”, “show my resolved tickets” or “status of INC0010023”. To reply, select a connected
+  ticket and choose **Review reply in Chat**. Tobi pauses for approval before posting.
+- The desktop watcher checks open linked tickets for status changes and public replies every two minutes by
+  default. It retries delivery after known failures. If a write may already have reached the provider, check
+  the portal before retrying. Tobi labels the uncertain delivery and does not replay that write.
 
 ## SOPs and documents: SharePoint
 
@@ -159,8 +171,7 @@ It uses your own Google account: a free Gmail account works, and a Google Worksp
   - `sop_folder`: a folder name, its ID, or its `drive.google.com/drive/folders/...` address.
   - `share_folder`: where uploads go. It is created if it is missing.
   - `sync_minutes`, `max_upload_mb`.
-  - `link_scope`: `anyone` (anyone with the link can view), or `domain` together with `domain: yourcompany.com` for
-    Workspace.
+  - `link_scope` defaults to `domain`. Set `domain: yourcompany.com` for Google Workspace. Domain sharing fails closed when the domain is missing.
 - **SOP details:** Drive has no library columns. Put lines like `Version: 2.0`, `ODC: HYD-ODC-2` or `Owner: IT Ops`
   in the file's **description** (right-click → File information → Details), and Tobi uses them.
 
@@ -171,3 +182,52 @@ What you can say:
 - "upload Documents/report.pdf to google drive" (asks first)
 - "share it with priya@company.com", or "make a view link for it" (asks first, because someone else will be able to
   open it)
+
+## AI models: Amazon Bedrock (AWS free credits)
+
+Tobi can think with Claude (or any other Bedrock model) instead of the NVIDIA models. New AWS accounts get up to
+**$200 in credits**: $100 at sign-up and up to $100 more for trying services such as Amazon Bedrock. They last up to
+6 months on the Free plan, or until they run out. Bedrock has no always-free tier, so every call spends credits.
+
+1. **Create the AWS account.** Go to **aws.amazon.com/free**, choose **Create a free account**, and pick the
+   **Free plan**. Use an e-mail that has never had an AWS account (credits are for new customers only). AWS may ask
+   for a card to verify you; the Free plan does not charge it.
+2. **Protect the account.** Sign in as the root user, open **Security credentials** and add MFA. Then open
+   **Billing and Cost Management > Budgets** and create a **Zero spend budget** so AWS e-mails you before any charge.
+3. **Earn the extra credits (optional).** On the console home page, the **Explore AWS** widget lists the activities
+   that give $20 each. One is "Use a foundation model in Amazon Bedrock playground": doing step 5 earns it.
+4. **Pick the region.** In the region menu at the top right choose **US East (N. Virginia) us-east-1** (the model ids
+   in `config.yaml` start with `us.`, so they need a US region).
+5. **Open Bedrock and try Claude.** Search **Bedrock** in the console. Open **Model catalog**, select
+   **Claude Sonnet 5.5**, and open it in the **Playground**. The first time you use an Anthropic model, Bedrock asks
+   for a short use-case form (company, intended use): fill it in once; access is usually immediate. Send "hello" to
+   check it answers. If the Free plan refuses the model, upgrade to the Paid plan under Billing: your remaining
+   credits move with you and are still spent first.
+6. **Make an API key.** In Bedrock, open **API keys > Generate long-term API key**, choose an expiry (30 days is
+   fine for testing) and copy the key. It is shown only once.
+7. **Put it in `.env`** (next to `config.yaml`), on its own line:
+
+   ```
+   AWS_BEARER_TOKEN_BEDROCK=<the key>
+   ```
+
+   Instead of an API key you can use `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of an IAM user with Bedrock
+   access. Add `AWS_REGION=...` only if you use a region other than us-east-1.
+8. **Switch Tobi to Bedrock.** In `config.yaml` set `model.provider: bedrock`. The models are under `model.bedrock`:
+   `name` (main), `fallback_name` and `fast_name` (the screen guide; it must read pictures). To use another model,
+   copy its **Inference profile ID** from the model's page in the Model catalog.
+9. **Check it**, then restart Tobi:
+
+   ```powershell
+   .venv\Scripts\python.exe scripts\check_model.py bedrock
+   .venv\Scripts\python.exe scripts\check_model.py bedrock --fast
+   ```
+
+   Both should end with `OK`. Tobi's settings page then shows the Bedrock model.
+
+Good to know:
+- Knowledge search keeps using the free NVIDIA embeddings, so keep `NVIDIA_API_KEY` in `.env`. Without it, set
+  `rag.embedding_provider: none` (keyword search only).
+- Watch your spending under **Billing > Free Tier** and **Cost Explorer**. Haiku costs a fraction of Sonnet: to make
+  the credits last longer, put `us.anthropic.claude-haiku-5-5` in `name` as well.
+- To go back, set `model.provider: nvidia`. A Bedrock key can be deleted any time under **API keys**.

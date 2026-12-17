@@ -35,7 +35,8 @@ def test_level_1_runs_and_is_audited():
     assert events[-1]["event"] == "tool_call" and events[-1]["tool"] == "get_disk_usage"
 
 
-def test_level_2_needs_approval():
+def test_level_2_needs_approval(monkeypatch):
+    monkeypatch.setattr("tools.org_context.environment", lambda: {"kind": "physical"})
     r = ToolRunner("t2", "network")
     with pytest.raises(PolicyError, match="approval"):
         r.run("flush_dns_cache")
@@ -122,6 +123,7 @@ def test_normal_requests_are_not_flagged(text):
 def fake_graph(monkeypatch):
     from langgraph.checkpoint.memory import MemorySaver
 
+    monkeypatch.setattr("tools.org_context.environment", lambda: {"kind": "physical"})
     monkeypatch.setattr(graph_module.router, "route", lambda request: {"agent": "network", "question": ""})
     def fake_model(system, user, validate):
         if '"tools"' in system:   # the planning call
@@ -167,11 +169,14 @@ def test_sensitive_request_is_refused_without_model_or_tools(monkeypatch):
         raise AssertionError("the model must not be called for a Level 3 request")
 
     monkeypatch.setattr(graph_module.router, "route", no_model)
-    result = runner.start(graph_module.build_graph(MemorySaver()), "Please install Zoom and give me admin rights")
+    graph = graph_module.build_graph(MemorySaver())
+    result = runner.start(graph, "Please install Zoom and give me admin rights")
+    from tools import tickets
+    assert result["status"] == "needs_approval" and not tickets.all_tickets()
+    result = runner.resume(graph, result["task_id"], True)
     state = result["state"]
     assert state["outcome"] == "escalated" and state["ticket"]["ref"] in state["report"]
-    assert not any(e["event"] == "tool_call" for e in audit.task_events(result["task_id"]))
-    from tools import tickets
+    assert [e["tool"] for e in audit.task_events(result["task_id"]) if e["event"] == "tool_call"] == ["raise_ticket"]
     assert tickets.all_tickets()[0]["category"] == "software_request"
 
 

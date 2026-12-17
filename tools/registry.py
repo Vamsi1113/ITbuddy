@@ -4,11 +4,12 @@ Every tool has a domain (the one specialist that may use it) and a risk tier:
   R0 read-only            runs automatically
   R1 low-impact change    needs user approval
   R2 medium change        needs user approval (shown with a stronger warning)
-  R3 high / irreversible  never executed by the agent: it opens a ticket for IT instead
+  R3 high / irreversible  never executed by the agent: it can propose a ticket for review
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 from typing import Callable
 
 R0, R1, R2, R3 = 0, 1, 2, 3
@@ -44,9 +45,24 @@ class ToolSpec:
 TOOLS: dict[str, ToolSpec] = {}
 
 
+def _read_operation(func):
+    """Report unavailable Windows checks as unavailable, without forwarding tracebacks to the model."""
+    @wraps(func)
+    def run(*args, **kwargs):
+        from tools.powershell import CommandError
+        try:
+            return func(*args, **kwargs)
+        except (CommandError, PermissionError):
+            return {"ok": False, "error": "Windows could not complete this check. Check device permissions or contact IT."}
+        except ImportError:
+            return {"ok": False, "error": "A component required for this check is unavailable on this device."}
+    return run
+
+
 def tool(domain: str, risk: int, description: str, params: tuple = (), change_note: str = "", summary: str = ""):
     def register(func):
-        TOOLS[func.__name__] = ToolSpec(func.__name__, func, domain, risk, description, tuple(params),
+        TOOLS[func.__name__] = ToolSpec(func.__name__, _read_operation(func) if risk == R0 else func,
+                                        domain, risk, description, tuple(params),
                                         change_note, summary)
         return func
     return register

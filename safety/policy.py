@@ -115,6 +115,11 @@ def _connector_guards() -> dict:
 
 def check_args(tool: str, args: dict) -> None:
     """Allow-list checks beyond the type checks in the registry. Raises PolicyError."""
+    if tool in {"restart_print_spooler", "clear_print_queue", "flush_dns_cache", "install_software",
+                "clean_approved_temp_files", "run_powershell", "set_printer_online", "start_quick_scan"}:
+        from tools.org_context import environment
+        if environment()["kind"] in ("avd", "remote_desktop"):
+            raise PolicyError("This could affect other people on your remote desktop. Please ask IT.")
     if tool == "close_process":
         from tools.performance import protection_reason  # local import avoids a cycle
         pid = args.get("pid")
@@ -184,7 +189,7 @@ def _shorten(result: dict, limit: int) -> dict:
     text = json.dumps(result, default=str)
     if len(text) <= limit:
         return result
-    return {"truncated": True, "data": text[: limit - 40]}
+    return {"truncated": True, "ok": result.get("ok") is True, "data": text[:max(0, (limit - 80) // 2)]}
 
 
 @dataclass
@@ -214,7 +219,8 @@ class ToolRunner:
         from tools.automation import TIMEOUTS      # a screen recording needs longer than the usual 30 s
         timeout = max(float(cfg("limits", "tool_timeout_seconds", default=30)), TIMEOUTS.get(tool, 0))
         try:
-            future = _pool.submit(spec.func, **args)
+            internal = {"task_id": self.task_id} if tool == "raise_ticket" else {}
+            future = _pool.submit(spec.func, **args, **internal)
             result = future.result(timeout=timeout)
             if not isinstance(result, dict):
                 result = {"result": result}

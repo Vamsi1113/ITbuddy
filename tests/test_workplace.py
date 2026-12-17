@@ -131,7 +131,7 @@ def test_file_type_and_page_limit_are_checked(at_a, monkeypatch):
     monkeypatch.setattr(org_rules, "file_facts", lambda name: {"name": name, "found": True, "problems": [], "path": "x",
                                                                 "ext": "pdf", "pages": 40})
     row = _by_name(org_rules.print_options("big.pdf"))["A-Mono-1"]
-    assert row["status"] == "ready" and any("manager" in c for c in row["conditions"])
+    assert row["status"] == "not_allowed" and "manager" in row["why_not"]
     assert any("secure release" in c for c in row["conditions"])
 
 

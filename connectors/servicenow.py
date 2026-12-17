@@ -70,18 +70,19 @@ _users: dict = {}
 
 
 def _caller_id(email: str = "") -> str:
-    """sys_id of the person the incident is for: the requester's e-mail if ServiceNow knows it, else the service account."""
-    for field, value in (("email", email), ("user_name", os.environ.get("SERVICENOW_USER", ""))):
-        if not value:
-            continue
-        key = f"{field}={value.lower()}"
-        if key not in _users:
-            rows = _api("GET", "/api/now/table/sys_user", params={"sysparm_query": f"{field}={value}",
-                                                                  "sysparm_fields": "sys_id", "sysparm_limit": 1}).get("result") or []
-            _users[key] = rows[0]["sys_id"] if rows else ""
-        if _users[key]:
-            return _users[key]
-    return ""
+    """Fail closed, including when a service account can read other callers' incidents."""
+    email = (email or itsm.requester_email()).strip()
+    if not re.fullmatch(r"[^@\s^=]+@[^@\s^=]+", email) or "javascript:" in email.lower():
+        raise itsm.ItsmError("Set TICKET_REQUESTER_EMAIL to your ServiceNow email.")
+    key = (_instance(), email.casefold())
+    if key not in _users:
+        rows = _api("GET", "/api/now/table/sys_user", params={"sysparm_query": f"email={email}",
+                    "sysparm_fields": "sys_id,email", "sysparm_limit": 2}).get("result") or []
+        if (len(rows) != 1 or not re.fullmatch(r"[\w-]+", rows[0].get("sys_id") or "")
+                or (rows[0].get("email") or "").casefold() != email.casefold()):
+            raise itsm.ItsmError("ServiceNow could not confirm your requester email.")
+        _users[key] = rows[0]["sys_id"]
+    return _users[key]
 
 
 def _value(v) -> str:
@@ -89,6 +90,10 @@ def _value(v) -> str:
     if isinstance(v, dict):
         return str(v.get("display_value") or v.get("value") or "")
     return str(v or "")
+
+
+def _raw(value):
+    return str(value.get("value") or "") if isinstance(value, dict) else str(value or "")
 
 
 class ServiceNow:
@@ -109,22 +114,25 @@ class ServiceNow:
         if _CATEGORY.get(category):
             body["category"] = _CATEGORY[category]
         caller = _caller_id(requester)
-        if caller:
-            body["caller_id"] = caller
+        body["caller_id"] = caller
         if work_notes:
             body["work_notes"] = itsm.safe_text(f"Raised by the Tobi IT assistant. What it found:\n{work_notes}", 6000)
         rec = _api("POST", "/api/now/table/incident", params={"sysparm_display_value": "true"}, json=body).get("result") or {}
         number = _value(rec.get("number"))
         if not number:
-            raise itsm.ItsmError("ServiceNow did not return an incident number")
+            raise itsm.DeliveryUnknown("ServiceNow did not return an incident number")
         return {"ref": number, "url": self.url(_value(rec.get("sys_id"))), "status": _value(rec.get("state")) or "New",
                 "priority": _value(rec.get("priority"))}
 
     def _record(self, ref: str) -> dict:
+        if not self.owns(ref):
+            raise itsm.ItsmError("Invalid incident number.")
+        caller = _caller_id()
         rows = _api("GET", "/api/now/table/incident", params={
-            "sysparm_query": f"number={ref.strip().upper()}", "sysparm_limit": 1, "sysparm_display_value": "true",
-            "sysparm_fields": "sys_id,number,short_description,state,priority,sys_updated_on,assigned_to,close_notes"}).get("result") or []
-        if not rows:
+            "sysparm_query": f"caller_id={caller}^number={ref.strip().upper()}", "sysparm_limit": 1, "sysparm_display_value": "all",
+            "sysparm_fields": "sys_id,caller_id,number,short_description,state,priority,sys_updated_on,assigned_to,close_notes"}).get("result") or []
+        if (not rows or _raw(rows[0].get("caller_id")) != caller
+                or _value(rows[0].get("number")).upper() != ref.strip().upper()):
             raise itsm.ItsmError(f"ServiceNow has no incident {ref.strip().upper()}")
         return rows[0]
 
@@ -155,14 +163,33 @@ class ServiceNow:
         _api("PATCH", f"/api/now/table/incident/{sys_id}", json={"comments": itsm.safe_text(text, 3000)})
         return {"ok": True}
 
-    def list_open(self) -> list[dict]:
-        caller = _caller_id(itsm.requester_email())
-        query = (f"caller_id={caller}^" if caller else "") + "active=true^ORDERBYDESCsys_created_on"
+    def _page(self, caller, offset, limit, active_only=False):
+        query = f"caller_id={caller}^" + ("active=true^" if active_only else "")
         rows = _api("GET", "/api/now/table/incident", params={
-            "sysparm_query": query, "sysparm_limit": 10, "sysparm_display_value": "true",
-            "sysparm_fields": "sys_id,number,short_description,state,priority"}).get("result") or []
-        return [{"ref": _value(r.get("number")), "title": _value(r.get("short_description")), "status": _value(r.get("state")),
-                 "priority": _value(r.get("priority")), "url": self.url(_value(r.get("sys_id")))} for r in rows]
+            "sysparm_query": query + "ORDERBYDESCsys_updated_on^ORDERBYsys_id",
+            "sysparm_limit": limit, "sysparm_offset": offset, "sysparm_display_value": "all",
+            "sysparm_fields": "sys_id,caller_id,number,short_description,state,priority,sys_created_on,sys_updated_on,close_notes"
+        }).get("result")
+        if not isinstance(rows, list) or any(_raw(r.get("caller_id")) != caller for r in rows):
+            raise itsm.ItsmError("Could not verify the ServiceNow response.")
+        return [{"ref": _value(r.get("number")), "title": _value(r.get("short_description")),
+                 "status": _value(r.get("state")), "resolved": _raw(r.get("state")) in ("6", "7"),
+                 "created": _raw(r.get("sys_created_on")), "updated": _raw(r.get("sys_updated_on")),
+                 "priority": _value(r.get("priority")), "resolution": _value(r.get("close_notes"))[:1500],
+                 "url": self.url(_value(r.get("sys_id")))} for r in rows]
+
+    def list_open(self) -> list[dict]:
+        return self._page(_caller_id(), 0, 10, active_only=True)
+
+    def list_history(self, limit=250) -> list[dict]:
+        caller, rows = _caller_id(), []
+        while len(rows) < limit:
+            size = min(50, limit - len(rows))
+            page = self._page(caller, len(rows), size)
+            rows.extend(page)
+            if len(page) < size:
+                break
+        return rows[:limit]
 
 
 PROVIDER = ServiceNow()

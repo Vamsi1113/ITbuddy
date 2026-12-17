@@ -79,7 +79,18 @@ def protection_reason(pid: int) -> str | None:
         return "it belongs to the system (access denied)"
     if not owner or owner.lower() != me.lower():
         return f"it runs as another user ({owner}), not as you"
+    if not _same_session(pid):
+        return "it is outside your current Windows session"
     return None
+
+
+def _same_session(pid: int) -> bool:
+    import ctypes
+    def session(pid):
+        value = ctypes.c_ulong()
+        return value.value if ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(value)) else None
+    current = session(os.getpid())
+    return current is not None and session(pid) == current
 
 
 @tool("performance", R0, "CPU %, RAM %, uptime right now. Use for a slow computer.")
@@ -103,6 +114,8 @@ def get_running_processes() -> dict:
     procs = []
     for p in psutil.process_iter(["pid", "name"]):
         try:
+            if not _same_session(p.pid):
+                continue
             p.cpu_percent(None)  # prime the CPU counter
             procs.append(p)
         except psutil.Error:
