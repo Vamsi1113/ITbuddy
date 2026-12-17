@@ -77,9 +77,25 @@ _HOW_ANYWHERE = re.compile(r"(?<!\w)how\s+(?:do|can|could|to|should|would)(?!\w)
 
 # The ticket desk's own requests (also what the "Raise a ticket" and "Check ticket status" buttons send).
 _LIST_REQUEST = re.compile(
-    r"\s*(?:please\s+)?(?:(?:list|show|check|find)(?:\s+me)?\s+)?(?:all\s+)?my\s+"
-    r"(?:(open|active|closed|resolved|completed|past)\s+)?(?:tickets|requests|incidents|issues)(?:\s+history)?[?.! ]*", re.I)
-_TICKET_REF = r"(?:[a-z][a-z0-9]{1,9}-\d{1,12}|inc\d{5,10})"
+    r"(?:(?:can|could|would) you )?(?:please )?(?:(?:list|show|check|find|fetch|get|pull|display|read)(?: me)? )?"
+    r"(?P<filters>(?:(?:all|my|the|of|open|active|closed|resolved|completed|past|service ?now) )*)"
+    r"(?P<kind>(?:incidents? (?:and|&) (?:service )?requests?|(?:service )?requests? (?:and|&) incidents?|"
+    r"tickets|requested items|request items|ritms|(?:service )?requests|incidents|issues))"
+    r"(?: history)?(?P<source> (?:in|on|from) (?:my )?service ?now)?(?: starting at (?P<start>\d{1,8}))?", re.I)
+_SNOW_REF = r"(?:inc|req|ritm)\d{5,10}"
+_TICKET_REF = rf"(?:[a-z][a-z0-9]{{1,9}}-\d{{1,12}}|{_SNOW_REF})"
+
+
+def ticket_followup(request, history):
+    """Use the last verified reference only for an explicit, read-only follow-up."""
+    if not history or history[-1].get("role") != "assistant":
+        return request
+    last = re.match(rf"I read ServiceNow ticket ({_SNOW_REF})\.", history[-1].get("text", ""), re.I)
+    if last and re.fullmatch(r"(?:(?:please|can you|could you) )?(?:help(?: me)? (?:to )?)?"
+                             r"(?:resolve|troubleshoot|fix|solve) (?:it|this|that)(?: ticket| incident| request)?[.? !]*",
+                             request.strip(), re.I):
+        return "Help me resolve " + last[1]
+    return request
 
 
 def ticket_query(request: str) -> dict | None:
@@ -89,13 +105,27 @@ def ticket_query(request: str) -> dict | None:
         description = draft.group(1).strip()
         return {"action": "create", "title": " ".join(description.split())[:120], "summary": description[:800],
                 "category": "incident", "priority": "P3"}
-    match = _LIST_REQUEST.fullmatch(request)
-    if match:
-        group = (match.group(1) or "").lower()
-        return {"action": "list", "filter": ("open" if group in ("open", "active") else "resolved" if group else "all")}
-    match = re.fullmatch(rf"\s*(?:(?:what is the )?status of (?:ticket )?)?({_TICKET_REF})[?.! ]*", request, re.I)
+    text = " ".join(request.lower().split()).strip("?.! ")
+    match = _LIST_REQUEST.fullmatch(text)
+    if match and (match["filters"] or match["source"] or text.startswith(("show ", "list ", "fetch ", "get "))):
+        filters = match["filters"].replace("service now", "servicenow").split()
+        status = ("open" if {"open", "active"}.intersection(filters) else
+                  "resolved" if {"closed", "resolved", "completed", "past"}.intersection(filters) else "all")
+        kind = match["kind"]
+        scope = ("incidents" if kind == "incidents" else "items" if kind in ("requested items", "request items", "ritms")
+                 else "requests" if kind in ("requests", "service requests") and
+                 (match["source"] or "servicenow" in filters or kind == "service requests")
+                 else "servicenow" if match["source"] or "servicenow" in filters or "incident" in kind else "all")
+        return {"action": "list", "filter": status, "scope": scope, "offset": max(0, int(match["start"] or 1) - 1)}
+    match = re.fullmatch(rf"(?:(?:what is the )?status of (?:ticket )?)?({_TICKET_REF})", text)
     if match:
         return {"action": "status", "ticket": match.group(1).upper()}
+    refs = re.findall(rf"\b{_SNOW_REF}\b", text)
+    if len(refs) == 1 and not re.search(r"\b(add|update|cancel|close|post|reply|comment|delete|assign|approve|reopen)\b", text):
+        if re.search(r"\b(help|resolve|solve|fix|troubleshoot|diagnose|resolution|solution|next steps)\b", text):
+            return {"action": "help", "ticket": refs[0].upper()}
+        if re.search(r"\b(show|open|get|fetch|check|status|details|describe|description|read|explain|summarize|view|about)\b", text):
+            return {"action": "status", "ticket": refs[0].upper()}
     match = re.fullmatch(rf"\s*add to ticket ({_TICKET_REF}):\s*(.+)", request, re.I | re.S)
     if match and match.group(2).strip():
         return {"action": "comment", "ticket": match.group(1).upper(), "summary": match.group(2).strip()[:1500]}
@@ -104,7 +134,7 @@ def ticket_query(request: str) -> dict | None:
 
 _TICKET_DESK = re.compile(r"^\s*(?:raise\s+a\s+ticket\s+for\s+it(?!\w)|show\s+(?:me\s+)?my\s+tickets(?!\w)|"
                           r"(?:what\s+is\s+the\s+)?status\s+of\s+(?:ticket\s+)?(?:[a-z][a-z0-9]{1,9}-\d+|inc\d{5,10}))|"
-                          r"(?<!\w)(?:inc\d{5,10}|itb-\d+)(?!\w)|"
+                          rf"(?<!\w)(?:{_SNOW_REF}|itb-\d+)(?!\w)|"
                           r"^\s*(?:please\s+)?(?:add|update|tell\s+it|reply)\b.{0,40}\b(?:my\s+)?ticket(?!\w)", re.IGNORECASE)
 
 

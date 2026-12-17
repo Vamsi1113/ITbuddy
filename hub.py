@@ -34,23 +34,26 @@ def _clean(row):
 
 def _read(pid):
     provider = itsm.PROVIDERS[pid]
-    rows = provider.list_history(MAX_REMOTE)
+    missing = []
+    rows = (provider.list_history(unavailable=missing) if pid == "servicenow"
+            else provider.list_history(MAX_REMOTE))
     if any(not provider.owns(row.get("ref")) for row in rows):
         raise ValueError("Unexpected reference")
-    return [_clean(r) for r in rows]
+    return [_clean(r) for r in rows], missing
 
 
-def refresh(previous=None):
+def refresh(previous=None, *, source=None):
     """Keep a failed source's last snapshot, labelled stale. Never reuse it for another source."""
-    ids = sources()
+    ids = [pid for pid in sources() if not source or pid == source]
     results = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
         work = {pid: pool.submit(_read, pid) for pid in ids}
         for pid, future in work.items():
             try:
-                rows = future.result()
+                rows, missing = future.result()
                 results[pid] = {"rows": rows, "at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                                "failed": False, "limited": len(rows) == MAX_REMOTE}
+                                "failed": False, "missing": missing,
+                                "limited": pid != "servicenow" and len(rows) == MAX_REMOTE}
             except Exception:
                 old = (previous or {}).get(pid, {})
                 results[pid] = {**old, "rows": old.get("rows", []), "failed": True}
@@ -59,7 +62,8 @@ def refresh(previous=None):
 
 def bucket(row):
     status = row["status"].casefold().replace("_", " ").strip()
-    if status in ("cancelled", "canceled", "declined", "rejected"):
+    if status in ("cancelled", "canceled", "declined", "rejected", "closed cancelled", "closed rejected",
+                  "closed incomplete", "closed skipped"):
         return "Cancelled"
     if row.get("resolved") or status in ("resolved", "done", "closed", "complete", "completed", "fixed", "solved"):
         return "Resolved"

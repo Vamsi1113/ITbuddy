@@ -42,6 +42,9 @@ class FakeServiceNow:
             self.incidents[n] = {"sys_id": f"s{len(self.incidents) + 1}", "number": n, "caller_id": kw["json"]["caller_id"], "state": "New",
                                  "short_description": kw["json"]["short_description"], "priority": "3 - Moderate"}
             return Resp(201, {"result": self.incidents[n]})
+        if path.endswith(("/table/sc_request", "/table/sc_req_item")) and method == "GET":
+            assert q["sysparm_query"].startswith("requested_for=u-admin^")
+            return Resp(body={"result": []})
         if path.endswith("/table/incident") and method == "GET":
             assert q["sysparm_query"].startswith("caller_id=u-admin^")
             if "number=" in q.get("sysparm_query", ""):

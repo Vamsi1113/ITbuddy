@@ -39,6 +39,9 @@ def test_mixed_history_and_failure(monkeypatch):
     def snow(method, path, params):
         if path.endswith("/sys_user"):
             return {"result": [{"email": "me@example.com", "sys_id": "user1"}]}
+        if path.endswith(("/sc_request", "/sc_req_item")):
+            assert params["sysparm_query"].startswith("requested_for=user1^")
+            return {"result": []}
         assert params["sysparm_query"].startswith("caller_id=user1^")
         assert "active=" not in params["sysparm_query"]
         return {"result": [{"number": "INC0011122", "state": "Waiting for customer",

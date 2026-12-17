@@ -231,18 +231,30 @@ def _shown(row: dict, live: dict | None) -> dict:
 
 
 @tool("it_request", R0, "List this user's recent local and connected tickets, including resolutions.",
-      params=(Param("status", "str", "filter by status", choices=("all", "open", "resolved"), required=False),))
-def list_my_tickets(status: str = "all") -> dict:
+      params=(Param("status", "str", "filter by status", choices=("all", "open", "resolved"), required=False),
+              Param("scope", "str", "ticket source or record type",
+                    choices=("all", "servicenow", "incidents", "requests", "items"), required=False),
+              Param("offset", "int", "number of matches to skip", required=False)))
+def list_my_tickets(status: str = "all", scope: str = "all", offset: int = 0) -> dict:
     import hub
-    live = hub.refresh()
+    live = hub.refresh() if scope == "all" else hub.refresh(source="servicenow")
     rows = hub.history(live)
+    if scope != "all":
+        prefixes = {"incidents": ("INC",), "requests": ("REQ", "RITM"), "items": ("RITM",)}
+        rows = [r for r in rows if r["source"] == "servicenow" and
+                r["ref"].startswith(prefixes.get(scope, ("INC", "REQ", "RITM")))]
     if status == "open":
         rows = [r for r in rows if r["group"] in ("Open", "Needs reply")]
     elif status == "resolved":
         rows = [r for r in rows if r["group"] == "Resolved"]
     out = {"ok": True, "count": len(rows), "tickets": [],
            "unavailable": [hub.NAMES[k] for k, v in live.items() if v["failed"]]}
-    for row in rows[:8]:
+    if scope != "all" and "servicenow" not in live:
+        out["unavailable"].append("ServiceNow")
+    for batch in live.values():
+        out["unavailable"].extend("ServiceNow " + name for name in batch.get("missing", []))
+    offset = max(0, offset)
+    for row in rows[offset:offset + 8]:
         item = {k: row[k] for k in ("ref", "status", "priority")}
         item.update(title=row["title"][:60], created=row["created"][:16].replace("T", " "),
                     system=hub.NAMES[row["source"]])
@@ -255,7 +267,7 @@ def list_my_tickets(status: str = "all") -> dict:
     return out
 
 
-@tool("it_request", R0, "Status and details of one ticket: ITB-0003, a ServiceNow number such as INC0010023 or a Jira "
+@tool("it_request", R0, "Status, description and details of one ITB ticket, ServiceNow INC, REQ, RITM or a Jira "
                         "key such as IT-12. Includes IT's latest replies.",
       params=(Param("ticket", "str", "ticket reference", max_len=20),))
 def get_ticket(ticket: str) -> dict:
@@ -269,7 +281,9 @@ def get_ticket(ticket: str) -> dict:
             except Exception as e:
                 return {"ok": False, "error": str(e)[:250]}
             return {"ok": True, "ref": live["ref"], "title": live["title"], "status": live["status"],
-                    "priority": live.get("priority", ""), "created": "", "system": p.name, "url": live.get("url", ""),
+                    "priority": live.get("priority", ""), "created": live.get("created", ""), "system": p.name,
+                    "url": live.get("url", ""), "description": live.get("description", ""),
+                    "assigned_to": live.get("assigned_to", ""), "resolved": live.get("resolved", False),
                     "resolution": live.get("resolution", ""), "comments": [c for c in live.get("comments") or [] if not c.get("mine")][-3:]}
         if _parse_ref(ticket) is None:
             return {"ok": False, "error": "Give a ticket reference such as ITB-0003, INC0010023 or IT-12"}
@@ -282,6 +296,9 @@ def get_ticket(ticket: str) -> dict:
     if not live and row.get("external_ref"):
         out["note"] = "Showing a saved copy. I couldn't check the latest status."
     if live:
+        if row.get("external_system") == "servicenow":
+            out.update({key: live[key] for key in ("title", "description", "resolved", "priority", "url", "resolution")
+                        if key in live})
         out["comments"] = [c for c in live.get("comments") or [] if not c.get("mine")][-3:]
         if live.get("assigned_to"):
             out["assigned_to"] = live["assigned_to"]

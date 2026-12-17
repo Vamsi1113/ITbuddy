@@ -197,6 +197,8 @@ class ToolRunner:
     task_id: str
     agent: str                      # the domain this runner acts for
     calls_made: int = 0
+    # For direct ticket display only. The model and audit still get the bounded tool result.
+    ticket_detail: dict | None = field(default=None, init=False, repr=False)
     max_calls: int = field(default_factory=lambda: int(cfg("limits", "max_tool_calls_per_request", default=10)))
 
     def run(self, tool: str, args: dict | None = None, *, approved: bool = False) -> dict:
@@ -228,6 +230,9 @@ class ToolRunner:
             result = {"ok": False, "error": f"'{tool}' timed out after {int(timeout)} seconds"}
         except Exception as e:  # tool failures are reported, never hidden
             result = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+        if self.agent == "it_request" and tool == "get_ticket" and result.get("system") == "ServiceNow":
+            self.ticket_detail = result
+            result = {k: result[k] for k in ("ok", "system", "ref", "title", "status", "priority") if k in result}
         result = _shorten(result, int(cfg("limits", "max_tool_output_chars", default=1500)))
         audit.log_event(self.task_id, "tool_call", agent=self.agent, tool=tool, args=args,
                         risk_level=spec.risk, detail=result)

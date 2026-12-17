@@ -29,7 +29,12 @@ Add `--ticket` to raise one test ticket, or `--sync` to pull the SharePoint and 
    matching user and read its identifier and email. Reads are scoped to that caller. If lookup fails, Tobi
    stops the request. The service account is never substituted as the caller.
 
-What to expect:
+### Reading ServiceNow tickets
+
+- “Show all my ServiceNow incidents and requests” lists the verified employee’s records. Use **Next tickets** for more, or **Tobi Hub → My tickets → Refresh** for the full paged history.
+- “Read the full description of REQ0010002” or just a ticket number loads the current record. **Help me resolve this** uses the description and local troubleshooting guidance. It does not close a ticket, order equipment or grant access.
+- The account needs read access to `incident` by `caller_id`, `sc_request` by `requested_for`, and `sc_req_item` by `requested_for`. An explicitly blank item requester may inherit the parent request’s verified requester. Grant read access to `description` for each table. Public replies depend on separate journal permissions.
+- Approval alone is not fulfilment. A missing table is flagged separately when the other tables can still be read. Descriptions are fetched on demand and secrets are masked. Only the reference is retained in chat memory for these detail replies. Local task history may contain the redacted report.
 
 - A free instance goes to sleep when it isn't used. Wake it on developer.servicenow.com.
 - While it's asleep, tickets are kept in Tobi and sent automatically once the instance answers again.

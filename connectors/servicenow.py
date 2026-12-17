@@ -1,4 +1,4 @@
-"""ServiceNow connector: raise incidents, read their status and comments, add comments (REST Table API).
+"""ServiceNow connector: read incidents, requests and requested items. Raise incidents and add approved replies.
 
 Credentials come from the .env file, never from config.yaml or code:
     SERVICENOW_INSTANCE   the instance name, for example dev12345 (from dev12345.service-now.com)
@@ -18,6 +18,7 @@ import time
 
 from connectors import itsm
 from connectors.base import ensure, guard
+from safety.redact import redact
 from tools.registry import R0, R1, Param, tool
 
 _INSTANCE = re.compile(r"[a-z0-9-]{3,40}")
@@ -26,7 +27,17 @@ _REF = re.compile(r"(?:INC|RITM|REQ)\d{5,10}", re.IGNORECASE)
 _IMPACT_URGENCY = {"P1": ("1", "1"), "P2": ("1", "2"), "P3": ("2", "2"), "P4": ("2", "3")}
 _CATEGORY = {"software_request": "software", "hardware_request": "hardware", "access_request": "inquiry",
              "question": "inquiry", "security": "inquiry", "service_request": "inquiry", "incident": ""}
-_RESOLVED = ("resolved", "closed", "canceled", "cancelled")
+_TABLES = {"INC": ("incident", "caller_id"), "REQ": ("sc_request", "requested_for"),
+           "RITM": ("sc_req_item", "requested_for")}
+_RESOLVED = {"resolved", "closed", "closed complete", "closed incomplete", "closed skipped", "canceled",
+             "cancelled", "closed cancelled", "closed rejected", "rejected", "complete", "completed"}
+
+
+def _kind(ref):
+    number = str(ref).strip().upper()
+    if not _REF.fullmatch(number):
+        raise itsm.ItsmError("Use an INC, REQ or RITM number.")
+    return next(prefix for prefix in _TABLES if number.startswith(prefix))
 
 
 def _instance() -> str:
@@ -103,8 +114,8 @@ class ServiceNow:
     def owns(ref: str) -> bool:
         return bool(_REF.fullmatch(str(ref or "").strip()))
 
-    def url(self, sys_id: str) -> str:
-        return f"{_base()}/nav_to.do?uri=incident.do?sys_id={sys_id}"
+    def url(self, sys_id: str, kind="INC") -> str:
+        return f"{_base()}/nav_to.do?uri={_TABLES[kind][0]}.do?sys_id={sys_id}"
 
     def create(self, title: str, description: str, priority: str = "P3", category: str = "incident",
                requester: str = "", work_notes: str = "") -> dict:
@@ -124,16 +135,44 @@ class ServiceNow:
         return {"ref": number, "url": self.url(_value(rec.get("sys_id"))), "status": _value(rec.get("state")) or "New",
                 "priority": _value(rec.get("priority"))}
 
+    def _read(self, kind, caller, offset, limit, *, number="", active_only=False):
+        table, owner = _TABLES[kind]
+        fields = f"sys_id,{owner},number,short_description,state,active,priority,sys_created_on,sys_updated_on,close_notes"
+        if kind == "REQ":
+            fields += ",request_state"
+        if number:
+            fields += ",description,assigned_to"
+        scope = f"{owner}={caller}"
+        condition = f"^number={number}" if number else ("^active=true" if active_only else "")
+        query = scope + condition
+        if kind == "RITM":
+            # Only an explicitly empty item owner can inherit the parent request's requester.
+            fields += ",request.requested_for,cat_item"
+            query += f"^NQrequested_forISEMPTY^request.requested_for={caller}" + condition
+        if not number:
+            query += "^ORDERBYDESCsys_updated_on^ORDERBYsys_id"
+        rows = _api("GET", "/api/now/table/" + table, params={
+            "sysparm_query": query, "sysparm_fields": fields, "sysparm_display_value": "all",
+            "sysparm_offset": offset, "sysparm_limit": limit}).get("result")
+        if not isinstance(rows, list) or len(rows) > limit:
+            raise itsm.ItsmError("Could not verify the ServiceNow response.")
+        for row in rows:
+            uid = _raw(row.get(owner))
+            if kind == "RITM" and not uid and owner in row:
+                direct = row[owner]
+                if (direct.get("value") if isinstance(direct, dict) else direct) == "":
+                    uid = _raw(row.get("request.requested_for"))
+            ref = _raw(row.get("number")).upper()
+            if uid != caller or _kind(ref) != kind or (number and ref != number):
+                raise itsm.ItsmError("Could not verify the ServiceNow ticket for your account.")
+        return rows
+
     def _record(self, ref: str) -> dict:
-        if not self.owns(ref):
-            raise itsm.ItsmError("Invalid incident number.")
-        caller = _caller_id()
-        rows = _api("GET", "/api/now/table/incident", params={
-            "sysparm_query": f"caller_id={caller}^number={ref.strip().upper()}", "sysparm_limit": 1, "sysparm_display_value": "all",
-            "sysparm_fields": "sys_id,caller_id,number,short_description,state,priority,sys_updated_on,assigned_to,close_notes"}).get("result") or []
-        if (not rows or _raw(rows[0].get("caller_id")) != caller
-                or _value(rows[0].get("number")).upper() != ref.strip().upper()):
-            raise itsm.ItsmError(f"ServiceNow has no incident {ref.strip().upper()}")
+        kind = _kind(ref)
+        number = ref.strip().upper()
+        rows = self._read(kind, _caller_id(), 0, 1, number=number)
+        if not rows or not re.fullmatch(r"[\w-]+", _raw(rows[0].get("sys_id"))):
+            raise itsm.ItsmError(f"I couldn’t find {number} for your ServiceNow account.")
         return rows[0]
 
     def _comments(self, sys_id: str) -> list[dict]:
@@ -145,51 +184,68 @@ class ServiceNow:
         except itsm.ItsmError:
             return []
         me = os.environ.get("SERVICENOW_USER", "").lower()
-        return [{"by": r.get("sys_created_by") or "IT", "at": r.get("sys_created_on", ""), "text": r.get("value", ""),
+        return [{"by": r.get("sys_created_by") or "IT", "at": r.get("sys_created_on", ""),
+                 "text": redact(r.get("value") or "")[0],
                  "mine": (r.get("sys_created_by") or "").lower() == me} for r in rows]
+
+    def _summary(self, row, kind):
+        state = (row.get("request_state") if kind == "REQ" else None) or row.get("state")
+        status = _value(state)
+        closed = (status.casefold() in _RESOLVED or _raw(state).replace("_", " ").lower() in _RESOLVED
+                  or _raw(row.get("active")).lower() in ("false", "0")
+                  or (kind == "INC" and _raw(state) in ("6", "7")))
+        return {"ref": _raw(row["number"]).upper(),
+                "title": itsm.safe_text(_value(row.get("short_description")) or _value(row.get("cat_item")), 250),
+                "status": status, "resolved": closed, "created": _raw(row.get("sys_created_on")),
+                "updated": _raw(row.get("sys_updated_on")), "priority": _value(row.get("priority")),
+                "resolution": itsm.safe_text(_value(row.get("close_notes")), 1500),
+                "url": self.url(_raw(row.get("sys_id")), kind)}
 
     def get(self, ref: str) -> dict:
         rec = self._record(ref)
-        sys_id = _value(rec.get("sys_id"))
-        status = _value(rec.get("state"))
-        return {"ref": _value(rec.get("number")), "title": _value(rec.get("short_description")), "status": status,
-                "priority": _value(rec.get("priority")), "updated": _value(rec.get("sys_updated_on")),
-                "assigned_to": _value(rec.get("assigned_to")), "url": self.url(sys_id),
-                "resolved": status.lower() in _RESOLVED, "resolution": _value(rec.get("close_notes"))[:400],
-                "comments": self._comments(sys_id)}
+        body = _raw(rec.get("description"))
+        return {**self._summary(rec, _kind(ref)), "assigned_to": _value(rec.get("assigned_to")),
+                "description": redact(body)[0],
+                "comments": self._comments(_raw(rec["sys_id"]))}
 
     def comment(self, ref: str, text: str) -> dict:
-        sys_id = _value(self._record(ref).get("sys_id"))
-        _api("PATCH", f"/api/now/table/incident/{sys_id}", json={"comments": itsm.safe_text(text, 3000)})
+        sys_id = _raw(self._record(ref)["sys_id"])
+        table = _TABLES[_kind(ref)][0]
+        _api("PATCH", f"/api/now/table/{table}/{sys_id}", json={"comments": itsm.safe_text(text, 3000)})
         return {"ok": True}
 
-    def _page(self, caller, offset, limit, active_only=False):
-        query = f"caller_id={caller}^" + ("active=true^" if active_only else "")
-        rows = _api("GET", "/api/now/table/incident", params={
-            "sysparm_query": query + "ORDERBYDESCsys_updated_on^ORDERBYsys_id",
-            "sysparm_limit": limit, "sysparm_offset": offset, "sysparm_display_value": "all",
-            "sysparm_fields": "sys_id,caller_id,number,short_description,state,priority,sys_created_on,sys_updated_on,close_notes"
-        }).get("result")
-        if not isinstance(rows, list) or any(_raw(r.get("caller_id")) != caller for r in rows):
-            raise itsm.ItsmError("Could not verify the ServiceNow response.")
-        return [{"ref": _value(r.get("number")), "title": _value(r.get("short_description")),
-                 "status": _value(r.get("state")), "resolved": _raw(r.get("state")) in ("6", "7"),
-                 "created": _raw(r.get("sys_created_on")), "updated": _raw(r.get("sys_updated_on")),
-                 "priority": _value(r.get("priority")), "resolution": _value(r.get("close_notes"))[:1500],
-                 "url": self.url(_value(r.get("sys_id")))} for r in rows]
-
     def list_open(self) -> list[dict]:
-        return self._page(_caller_id(), 0, 10, active_only=True)
+        return [self._summary(r, "INC") for r in self._read("INC", _caller_id(), 0, 10, active_only=True)]
 
-    def list_history(self, limit=250) -> list[dict]:
-        caller, rows = _caller_id(), []
-        while len(rows) < limit:
-            size = min(50, limit - len(rows))
-            page = self._page(caller, len(rows), size)
-            rows.extend(page)
+    def _history(self, kind, caller, limit):
+        records = {}
+        offset = 0
+        while limit is None or offset < limit:
+            size = 100 if limit is None else min(100, limit - offset)
+            page = self._read(kind, caller, offset, size)
+            before = len(records)
+            for rec in page:
+                item = self._summary(rec, kind)
+                records.setdefault(item["ref"], item)
             if len(page) < size:
                 break
-        return rows[:limit]
+            if len(records) == before:
+                raise itsm.ItsmError("ServiceNow repeated a page of results.")
+            offset += size
+        return list(records.values())
+
+    def list_history(self, limit=None, *, unavailable=None) -> list[dict]:
+        caller, rows = _caller_id(), []
+        for kind in _TABLES:
+            try:
+                rows.extend(self._history(kind, caller, limit))
+            except itsm.ItsmError:
+                if unavailable is None:
+                    raise
+                unavailable.append(kind)
+        if unavailable and len(unavailable) == len(_TABLES):
+            raise itsm.ItsmError("I couldn’t refresh ServiceNow.")
+        return sorted(rows, key=lambda r: (r["updated"], r["ref"]), reverse=True)[:limit]
 
 
 PROVIDER = ServiceNow()
@@ -235,8 +291,8 @@ def servicenow_create_incident(short_description: str, description: str = "", ur
             **({"error": t["sync_error"]} if t.get("sync_error") else {})}
 
 
-@tool("servicenow", R0, "Look up a ServiceNow incident by its number (for example INC0010023): status, who has it, "
-                        "and IT's latest comments.",
+@tool("servicenow", R0, "Look up a ServiceNow INC, REQ or RITM by number, including its description, "
+                        "status, assignment and latest public comments.",
       params=(Param("incident", "str", "incident number", max_len=20),))
 @_safe
 def servicenow_get_incident(incident: str) -> dict:

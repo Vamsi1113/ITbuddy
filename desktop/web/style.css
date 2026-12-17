@@ -80,6 +80,7 @@ svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width:
 .out .bubble code { background: rgba(255, 255, 255, .15); }
 .bubble pre { margin: 5px 0; padding: 7px 9px; border-radius: 9px; background: rgba(19, 27, 43, .07); overflow-x: auto; }
 .bubble pre code { background: none; padding: 0; white-space: pre; }
+.bubble p:has(b:only-child) + pre code { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .bubble blockquote { margin: 4px 0; padding: 3px 9px; background: rgba(91, 145, 163, .1); border-radius: 7px; }
 .bubble a { color: #1F6F8B; text-decoration: underline; text-underline-offset: 2px; }
 .out .bubble a { color: #9AD3F0; }

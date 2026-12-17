@@ -13,7 +13,7 @@ from tools.registry import R0, TOOLS, catalogue_text, tools_for, validate_args
 
 SAMPLE_ARGS = {"status": "all", "host": "www.microsoft.com", "port": 443, "setting": "developer_mode", "device_class": "Monitor",
                "search": "microsoft", "days": 3, "hours": 6, "name": "zoom", "url": "https://www.microsoft.com",
-               "query": "how do I connect to the vpn", "ticket": "ITB-0001",
+               "query": "how do I connect to the vpn", "ticket": "ITB-0001", "scope": "all",
                "symptoms": "vpn keeps disconnecting", "doc_id": "network_and_vpn", "section": "VPN",
                "code_or_message": "0x80070005", "app": "outlook", "os_filter": "any", "doc_type_filter": "any",
                "topic": "password policy", "role_filter": "any", "context": "test", "chunk_id": "nope",

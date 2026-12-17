@@ -155,6 +155,7 @@ def route_node(state: State) -> dict:
     original = request
     history = state.get("history") or []
     followup = state.get("followup")
+    request = router.ticket_followup(request, history)
     # Answer capability questions before a rewrite or Autopilot can propose an action.
     reply = capabilities.reply(request, history)
     from agent import operations
@@ -427,24 +428,48 @@ def _service_desk(state: State) -> dict:
                 "diagnosis": f"Here's my draft for {ref}.", "what_changes": comment,
                 "steps": [{"tool": "add_ticket_comment", "args": {"ticket": ref, "comment": comment},
                            "label": label}]}}
-    elif choice["action"] == "status":
+    options = []
+    if choice["action"] in ("status", "help"):
         out = _run(runner, "get_ticket", {"ticket": choice["ticket"]})
-        text = _status_text(out)
+        detail = runner.ticket_detail or out
+        text = _status_text(detail)
+        if detail.get("system") == "ServiceNow" and detail.get("ok"):
+            from agent.ticket_help import advice
+            ref = detail["ref"]
+            if choice["action"] == "help":
+                text += "\n\n**What I suggest**\n\n" + advice(detail)
+            else:
+                options.append(choices.send("Help me resolve this", f"Help me resolve {ref}"))
+            options.append(choices.send("My ServiceNow tickets", "Show my ServiceNow tickets"))
     else:
-        out = _run(runner, "list_my_tickets", {"status": choice.get("filter", "all")})
+        status = choice.get("filter", "all")
+        scope = choice.get("scope", "all")
+        offset = choice.get("offset", 0)
+        out = _run(runner, "list_my_tickets", {"status": status, "scope": scope, "offset": offset})
         rows = out.get("tickets", [])
-        text = ("I didn’t find any matching tickets in the available sources." if not rows else "Your most recent tickets:\n\n" + "\n".join(
+        total = out.get("count", 0)
+        end = offset + len(rows)
+        text = ("I didn’t find any matching tickets in the available sources." if not rows else
+                f"Showing **{offset + 1}–{end} of {total}** tickets, most recent first.\n\n" + "\n".join(
             f"- **{t['ref']}** {t['title']} — {t['status']}" + (f", {t['priority']}" if t.get("priority") else "")
             + (f", opened {t['created']}" if t.get("created") else "") + (f" · {t['system']}" if t.get("system") else "")
             for t in rows))
-        if out.get("count", 0) > len(rows):
-            text += "\n\nOpen Tobi Hub to see more."
+        if rows and total > end:
+            label = {"servicenow": "ServiceNow tickets", "requests": "ServiceNow requests", "items": "requested items",
+                     "incidents": "incidents"}.get(scope, "tickets")
+            options.append(choices.send("Next tickets", f"Show my {status} {label} starting at {end + 1}"))
+        for row in rows:
+            if row["system"] == "ServiceNow":
+                ref = row["ref"]
+                options.append(choices.send(ref, f"Show details of {ref}", row["title"]))
+        if any(r["system"] == "ServiceNow" for r in rows):
+            text += "\n\nSend a number to read its description, or ask me to help resolve it."
         if out.get("unavailable"):
             text += "\n\nI couldn’t refresh " + ", ".join(out["unavailable"]) + ". Saved copies may be outdated."
-        if not out.get("ok"):
+        if not out.get("ok") or out.get("truncated"):
             text = "I couldn’t load your tickets. Try refreshing Tobi Hub."
     return {"diagnostics": {"tickets": out}, "tool_calls": runner.calls_made, "outcome": "no_action",
-            "proposal": {"diagnosis": text, "fix": None}}
+            "proposal": {"diagnosis": text, "fix": None, "choices": options}}
 
 
 def _status_text(out: dict) -> str:
@@ -456,7 +481,14 @@ def _status_text(out: dict) -> str:
     opened = f", opened {out['created']}" if out.get("created") else ""
     text = f"Ticket **{out['ref']}**{where} \"{out['title']}\" is **{out['status']}** (priority {out['priority'] or 'not set'}{opened})."
     if out.get("assigned_to"):
-        text += f" {out['assigned_to']} is working on it."
+        text += f" Assigned to {out['assigned_to']}."
+    if out.get("system") == "ServiceNow":
+        body = out.get("description")
+        if body:
+            # Display external text literally. No Markdown links, images or actions from a ticket.
+            text += "\n\n**ServiceNow description**\n\n```\n" + body.replace("```", "ˋˋˋ") + "\n```"
+        elif not out.get("note"):
+            text += "\n\nNo description was available to this account."
     if out.get("resolution"):
         text += f"\n\nResolution: {out['resolution']}"
     for c in out.get("comments") or []:

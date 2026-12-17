@@ -93,7 +93,9 @@
   }
 
   function chunks(report) {
-    const parts = String(report || '').split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+    // Keep quoted ticket descriptions intact, including blank lines inside the text.
+    const parts = String(report || '').split(/(```[\s\S]*?```)/)
+      .flatMap((s, i) => i % 2 ? [s] : s.split(/\n{2,}/)).map((s) => s.trim()).filter(Boolean);
     const merged = [];
     for (const p of parts) {                         // keep a heading line together with the list that follows it
       const prev = merged[merged.length - 1];

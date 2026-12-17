@@ -36,7 +36,10 @@ def _sync():
     caption = "New tickets go to " + (active.name + " after approval." if active else "your local Tobi desk only.")
     st.caption(caption + "  •  Imported tickets stay in this tab.")
     if any(r.get("limited") for r in batches.values()):
-        st.caption("Includes up to 250 recent tickets per connected service.")
+        st.caption("Includes up to 250 recent Jira tickets.")
+    for batch in batches.values():
+        if batch.get("missing"):
+            st.warning("I couldn’t refresh these ServiceNow records — " + ", ".join(batch["missing"]) + ".")
     with st.expander("Ticket sources", expanded=any(b["failed"] for b in batches.values())):
         for pid in ("jira", "servicenow"):
             batch = batches.get(pid)
@@ -103,18 +106,25 @@ def _local(row):
 def _connected(row):
     pid, ref = row["source"], row["ref"]
     state = st.session_state
-    if st.button("Check latest replies", key="replies_" + ref):
+    snow = pid == "servicenow"
+    if snow:
+        _ask("Help me resolve this", f"Help me resolve {ref}", key="resolve_" + ref)
+    check = st.button("Refresh details and replies" if snow else "Check latest replies", key="replies_" + ref)
+    if check or (snow and (state.get("hub_detail") or ())[:2] != (pid, ref)):
         state.pop("hub_detail", None)
         try:
-            with st.spinner("Checking for public replies…"):
+            with st.spinner("Checking the latest details and public replies…"):
                 latest = itsm.PROVIDERS[pid].get(ref)
             state.hub_detail = (pid, ref, latest)
         except Exception:
-            st.warning("I couldn’t verify the latest replies. Check your connection and ticket permissions.")
+            st.warning("I couldn’t verify the latest details. Check your connection and ticket permissions.")
     detail = state.get("hub_detail")
     if detail and detail[:2] == (pid, ref):
         live = detail[2]
         st.text("Latest status · " + itsm.safe_text(live.get("status"), 100))
+        if snow:
+            st.markdown("**ServiceNow description**")
+            st.text(live.get("description") or "No description was available to this account.")
         if live.get("assigned_to"):
             st.text("Assigned to " + itsm.safe_text(live["assigned_to"], 160))
         if not live.get("comments"):
@@ -170,6 +180,8 @@ def _browse(rows):
     st.subheader("Ticket details")
     with st.container(border=True):
         st.text(row["ref"] + "  ·  " + row["title"])
+        if row.get("summary") and row["source"] == "servicenow" and row["origin"] != "Imported":
+            st.caption("Saved summary")
         if row.get("summary"):
             st.text(row["summary"])
         if row.get("work_notes"):

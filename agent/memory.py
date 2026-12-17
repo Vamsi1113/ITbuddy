@@ -66,6 +66,10 @@ class Conversation:
         if not text:
             return
         text, _ = redact(text)
+        # Keep external descriptions and replies out of later prompts and memory summaries.
+        ticket = re.match(r'Ticket \*\*((?:INC|REQ|RITM)\d{5,10})\*\* in ServiceNow ', text)
+        if role == "assistant" and ticket:
+            text = f"I read ServiceNow ticket {ticket[1]}. Ask me to read it again for the latest details."
         with self._lock:
             self._turns.append({"role": role, "text": _shorten(text, TURN_CHARS), "at": round(time.time())})
             due = len(self._turns) > self._max

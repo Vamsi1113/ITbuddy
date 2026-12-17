@@ -50,8 +50,8 @@ def for_the_guide(text: str, history=None) -> bool:
     ("open msword", "install zoom"). Anything unclear goes to the guide too, which hands real new requests back."""
     t = text.replace("’", "'")
     from agent.specialists import COMPUTER_USE
-    from agent import capabilities, desktop_requests, operations
-    if (capabilities.reply(t, history) or capabilities.asks_about_features(t)
+    from agent import capabilities, desktop_requests, operations, router
+    if (router.ticket_query(t) or capabilities.reply(t, history) or capabilities.asks_about_features(t)
             or desktop_requests.pick(t, history) or operations.match(t)):
         return False
     if _ABOUT_SCREEN.search(t) or COMPUTER_USE.TELLING.search(t):
