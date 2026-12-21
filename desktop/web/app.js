@@ -120,20 +120,24 @@
   }
 
   // ------------------------------------------------------------------ clickable options under a reply
-  /** Each suggestion is its own small box with a toggle mark: one click picks it and does it. */
+  /** Follow-ups are actions. Only a draft that can be unpicked has a pressed state. */
   function addChoices(list) {
     const group = document.createElement('div');
     group.className = 'choices';
     group.setAttribute('role', 'group');
-    group.setAttribute('aria-label', 'Options');
+    const invite = document.createElement('span');
+    invite.className = 'invite';
+    invite.textContent = list.length === 1 ? 'Would you like to try this?' : 'What would you like to do next?';
+    group.setAttribute('aria-label', invite.textContent);
+    group.appendChild(invite);
     list.forEach((c, i) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'choice';
-      b.style.animationDelay = `${i * 60}ms`;
-      b.setAttribute('aria-pressed', 'false');
+      b.style.animationDelay = `${i * 125}ms`;
+      if (c.fill) b.setAttribute('aria-pressed', 'false');
       if (c.hint) b.title = c.hint;
-      b.innerHTML = `<span class="mark" aria-hidden="true"></span><span class="txt"><b>${esc(c.label)}</b>` +
+      b.innerHTML = `<span class="txt"><b>${esc(c.label)}</b>` +
         `${c.hint ? `<small>${esc(c.hint)}</small>` : ''}</span><span class="go-arrow" aria-hidden="true">${c.fill ? '✎' : '›'}</span>`;
       b._choice = c;
       group.appendChild(b);
@@ -142,7 +146,10 @@
     state.lastWho = null; state.lastRow = null;
     scroll();
   }
-  const mark = (b, on) => { b.classList.toggle('picked', on); b.setAttribute('aria-pressed', String(on)); };
+  const mark = (b, on) => {
+    b.classList.toggle('picked', on);
+    if (b._choice.fill) b.setAttribute('aria-pressed', String(on));
+  };
   /** A new message makes earlier options out of date: they stay visible but can no longer be clicked. */
   function retireChoices() {
     $$('.choices:not(.retired)', stream).forEach((g) => {

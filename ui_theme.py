@@ -249,6 +249,36 @@ section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p 
 }}
 [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) p {{ color: var(--mint) !important; }}
 
+/* Only follow-up buttons animate. Approval controls stay fixed. */
+@keyframes followupWave {{
+  0% {{ opacity: 0; transform: translateY(8px); }}
+  70% {{ opacity: 1; transform: translateY(-2px); }}
+  100% {{ transform: none; }}
+}}
+[data-testid="stChatMessage"] [class*="st-key-opt"] button {{
+  --edge: #adc9d1; position: relative; overflow: visible; min-height: 2.35rem; border-radius: 12px 8px 12px 12px;
+  background: #fff; border: 1px solid var(--edge); margin-right: 9px; margin-top: 6px;
+  padding: .32rem 1.25rem .32rem .8rem; animation: followupWave .36s ease-out backwards;
+}}
+[data-testid="stChatMessage"] [class*="st-key-opt"] button p {{ font-size: calc(.88rem - 2px) !important; }}
+[data-testid="stChatMessage"] [class*="st-key-opt"] button:is(:hover,:focus-visible) {{
+  --edge: var(--teal); background: #f2fbf7;
+}}
+[data-testid="stChatMessage"] [class*="st-key-opt"] button::before,
+[data-testid="stChatMessage"] [class*="st-key-opt"] button::after {{
+  content: ""; position: absolute; right: -4px; top: -4px; width: 13px; height: 13px;
+  background: var(--edge); clip-path: path("M0 3 C5 3 8 .5 12.4 .08 Q13 0 12.92 .6 C12.5 5 10 8 10 13 H9 V10 L3 4 H0 Z");
+}}
+[data-testid="stChatMessage"] [class*="st-key-opt"] button::after {{
+  background: inherit; clip-path: path("M0 4 C5 4 8.4 1.6 11.85 1.15 C11.4 4.6 9 8 9 13 H0 Z");
+}}
+[data-testid="stChatMessage"] [class*="st-key-opt"][class*="_1"] button {{ animation-delay: .125s; }}
+[data-testid="stChatMessage"] [class*="st-key-opt"][class*="_2"] button {{ animation-delay: .25s; }}
+[data-testid="stChatMessage"] [class*="st-key-opt"][class*="_3"] button {{ animation-delay: .375s; }}
+@media (prefers-reduced-motion: reduce) {{
+  [data-testid="stChatMessage"] [class*="st-key-opt"] button {{ animation: none; }}
+}}
+
 /* ---- the approval sheet ---- */
 [class*="st-key-approval_card"] {{
   border: 1px solid var(--line-strong); border-left: 5px solid var(--teal); border-radius: 18px; padding: 1rem 1.2rem !important;

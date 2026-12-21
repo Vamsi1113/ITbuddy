@@ -175,6 +175,7 @@ def render_message(msg: dict, index: int) -> None:
         latest = index == len(st.session_state.messages) - 1
         st.markdown((msg.get("chat_text") if latest and msg.get("choices") else None) or msg["content"])
         if latest and msg.get("choices"):
+            st.caption("Would you like to try this?" if len(msg["choices"]) == 1 else "What would you like to do next?")
             for i, c in enumerate(msg["choices"]):          # the suggested next steps, as buttons
                 if c.get("review"):
                     st.button(c["label"], key=f"opt{index}_{i}", on_click=_open_review, args=(c["review"],),
