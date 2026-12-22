@@ -11,6 +11,7 @@ from safety.redact import redact
 
 from . import REVIEWS, analyze, guide
 from .catalog import validate
+from . import demo
 
 
 def _signals(key, r):
@@ -121,12 +122,12 @@ def advice(key, rows):
         context, check)
 
 
-def simulate(key, selected, approved):
+def simulate(key, selected, approved, *, name=None):
     """No user records accepted. A demo decision never grants enterprise authority."""
     if approved is not True or policy.is_read_only():
         raise PermissionError("An explicit demo approval is required.")
     spec = REVIEWS[key]
-    rows = spec.sample()
+    rows = demo.records(key, name) if name or demo.available() else spec.sample()
     before = analyze(key, rows)
     if spec.mode != "AI" or type(selected) is not int or not 0 <= selected < len(before):
         raise ValueError("Select an AI example proposal.")

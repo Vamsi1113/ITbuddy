@@ -50,7 +50,9 @@ def for_the_guide(text: str, history=None) -> bool:
     ("open msword", "install zoom"). Anything unclear goes to the guide too, which hands real new requests back."""
     t = text.replace("’", "'")
     from agent.specialists import COMPUTER_USE
-    from agent import capabilities, desktop_requests, operations, router
+    from agent import capabilities, desktop_requests, operations, router, wifi
+    if wifi.starts(t) or re.search(r"\b(?:onboarding|new joiner|just joined)\b", t, re.I):
+        return False
     if (router.ticket_query(t) or capabilities.reply(t, history) or capabilities.asks_about_features(t)
             or desktop_requests.pick(t, history) or operations.match(t)):
         return False
@@ -81,6 +83,7 @@ class Api:
         from agent.memory import CHAT_FILE, Conversation
         # earlier messages of this chat: saved to disk and compacted when long ("New chat" clears it)
         self._memory = Conversation(compact=True, path=CHAT_FILE)
+        self._journey = None
         self.quitting = False               # True once Quit was chosen (the chat may then really close)
         self._on_shown = None
         self._visible = False
@@ -200,7 +203,9 @@ class Api:
         if followup != "handed back":                    # the guide already noted what the user wrote
             self._memory.add("user", text)
         clicked = followup if followup in ("exact", "choice") else None
-        self._spawn(lambda cb: runner.start(self._get_graph(), text, cb, mode=mode, history=history, followup=clicked))
+        journey, self._journey = self._journey, None
+        self._spawn(lambda cb: runner.start(self._get_graph(), text, cb, mode=mode, history=history,
+                                            followup=clicked, journey=journey))
         return {"ok": True}
 
     def guide(self, what: str) -> dict:
@@ -237,6 +242,7 @@ class Api:
         if self._guide is not None:
             self._guide.quiet_stop()
         self._memory.clear()
+        self._journey = None
         return True
 
     def resume(self, task_id: str, approved: bool) -> dict:
@@ -268,6 +274,7 @@ class Api:
                     self._note_unread()
                 else:
                     state = result["state"]
+                    self._journey = state.get("journey")
                     self._memory.add("assistant", state.get("report", ""))
                     self._push(type="done", task_id=result["task_id"], outcome=state.get("outcome"),
                                report=state.get("chat_text") or state.get("report", ""),

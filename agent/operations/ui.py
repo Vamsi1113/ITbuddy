@@ -10,7 +10,7 @@ import streamlit as st
 from agent import llm
 from safety import policy
 
-from . import REVIEWS, analyze, guide
+from . import REVIEWS, analyze, demo, guide
 from .catalog import convert, read_csv, write_csv
 from .review import advice, compare, packet, simulate
 
@@ -37,7 +37,7 @@ def _editor(key, spec, version):
     return edited.fillna("").to_dict("records")
 
 
-def _demo(key, findings, locked):
+def _demo(key, findings, locked, name):
     eligible = [i for i, f in enumerate(findings) if f.change]
     if not eligible:
         return
@@ -48,10 +48,10 @@ def _demo(key, findings, locked):
         st.write(item.action)
         st.caption(f"Example approver · {REVIEWS[key].owner}. The following observations are invented to test verification.")
         st.json([{"sample row": n + 1, **{k: str(v) for k, v in values.items()}} for n, values in item.change])
-        marker = (key, i)
+        marker = (key, name, i)
         a, b = st.columns(2)
         if a.button("Approve simulation", disabled=locked):
-            st.session_state.ops_demo = (marker, simulate(key, i, True))
+            st.session_state.ops_demo = (marker, simulate(key, i, True, name=name))
         if b.button("Decline simulation", disabled=locked):
             st.session_state.ops_demo = (marker, None)
         if st.session_state.get("ops_demo", (None,))[0] == marker:
@@ -128,6 +128,50 @@ def _handoff(spec, digest, idx, report, locked):
             st.text(" · ".join(decisions[idx]))
 
 
+def _snapshot(key):
+    st.info("TCS demo · 17 Dec 2026 · Fictional records in INR and Indian time. Nothing here changes a live account.")
+    with st.expander("Explore the 60 employees, laptops and service requests"):
+        table = st.selectbox("Directory", ["Employees", "Microsoft access", "Laptops", "Devices", "ServiceNow", "Jira", "Role matrix"])
+        staff = demo.register("Employees")
+        offices = {p["office"]: f"{p['department']} · {p['business_unit']} · {p['city']}" for p in staff}
+        entries = demo.register(table)
+        if "office" in entries[0]:
+            site = st.selectbox("Department and unit", ["All", *offices], format_func=lambda k: offices.get(k, k))
+            if site != "All":
+                entries = [entry for entry in entries if entry["office"] == site]
+        st.dataframe(entries, hide_index=True, width="stretch")
+        st.download_button("Download all demo files", demo.archive(), "TOBI Enterprise Data.zip", "application/zip")
+    name = None
+    if key in demo.PERSON:
+        people = {p["name"]: p for p in demo.people(key)}
+        options = list(people) if key == "stock" else [*people, "All employees"] if key == "groups" else ["All employees", *people]
+        selected = st.selectbox("Employee", options, key=f"ops_employee_{key}", on_change=_clear)
+        if selected in people:
+            name = selected
+            p = people[name]
+            if key in ("groups", "stock"):
+                st.write(f"**{name}** · {p['job_title']} · {p['city']}")
+                from .onboarding import steps
+                items = steps(p)
+                index = st.selectbox("Onboarding step", range(len(items)),
+                                     format_func=lambda i: f"{i+1}. {items[i].title}",
+                                     key=f"onboarding_{key}_{p['employee_id']}")
+                item = items[index]
+                st.text(item.status)
+                st.write(item.help)
+                if item.draft:
+                    service = item.draft
+                    with st.expander(f"Preview a {service} access request"):
+                        draft = demo.access_draft(p, service)
+                        st.text(draft)
+                        st.download_button("Save draft", draft, f"{service}-{p['employee_id']}.txt",
+                                           key=f"draft_{service}_{p['employee_id']}")
+                        st.caption("Demo only. Nothing is sent to ServiceNow.")
+            with st.expander(f"{name} · {p['city']} · {p['request']}"):
+                st.text(demo.profile(p))
+    return demo.records(key, name), name
+
+
 def render():
     st.subheader("Operations")
     key = st.selectbox("What would you like to review?", list(REVIEWS), format_func=lambda k: REVIEWS[k].name,
@@ -145,12 +189,21 @@ def render():
     mode = st.radio("Records", ["Synthetic example", "Enter or import my records"], horizontal=True,
                     key="ops_mode", on_change=_clear)
     sample = mode == "Synthetic example"
+    snapshot = sample and demo.available()
     label = "Synthetic example" if sample else "User-supplied snapshot"
     version = st.session_state.get("ops_version", 0)
     if sample:
-        st.info("Synthetic example. All records and outcomes are fictional. No systems will be changed.")
-        rows = spec.sample()
-        st.dataframe(rows, hide_index=True, width="stretch")
+        if snapshot:
+            label = "TCS synthetic example 2026-12-17"
+            rows, name = _snapshot(key)
+        else:
+            st.info("Synthetic example. All records and outcomes are fictional. No systems will be changed.")
+            rows, name = spec.sample(), None
+        if name and key in ("groups", "stock"):
+            with st.expander("See the source records"):
+                st.dataframe(rows, hide_index=True, width="stretch")
+        else:
+            st.dataframe(rows, hide_index=True, width="stretch")
     else:
         st.info("Use aliases and one currency. Data stays in this Hub session unless you choose to share a preview. "
                 "Switching review or input mode clears your edits. Download results before leaving.")
@@ -162,11 +215,11 @@ def render():
                       "number": "Number ≥ 0", "pct": "0 to 100", "rate": "−100 to 1000 percent"}.get(kind, kind)}
                       for name, kind in spec.fields.items()])
     st.download_button("Download example CSV" if sample else "Download empty CSV template",
-                       write_csv(spec.fields, spec.sample() if sample else []),
+                       write_csv(spec.fields, rows if sample else []),
                        f"{'example' if sample else 'template'}-{key}.csv", "text/csv")
     try:
         if not sample:
-            st.caption("Add rows directly below or upload a file. IDs use letters, digits, dots, hyphens and underscores.")
+            st.caption("Add rows directly below or upload a file. IDs use letters, digits, single spaces, dots, hyphens and underscores.")
             rows = _editor(key, spec, version)
             if not rows:
                 return
@@ -179,12 +232,21 @@ def render():
     st.caption("Local analysis · Illustrative rules only. Approval, live changes and closure belong to the responsible owner.")
     output = [{"result": i, "subject": item.subject, "status": item.status, "evidence": item.evidence,
                "recommendation": item.action, "verification": item.check} for i, item in enumerate(findings, 1)]
-    st.dataframe(output, hide_index=True, width="stretch")
     digest = hashlib.sha256(json.dumps([key, label, rows], sort_keys=True).encode()).hexdigest()
-    idx = st.selectbox("Inspect result", range(len(findings)), format_func=lambda i: f"{i + 1} · {findings[i].subject}",
-                       key=f"ops_detail_{digest}")
-    focus = findings[idx]
-    st.text(f"{focus.status} · {focus.evidence}\n{focus.action}\n{focus.check}")
+    if sample and name and key in ("groups", "stock"):
+        if key == "stock":
+            st.info(demo.laptop_summary(demo.named_employee(name), findings))
+        else:
+            for item in findings:
+                st.write(f"**{item.subject.split(' / ')[-1]}** · {item.action}")
+        with st.expander("See the full comparison"):
+            st.dataframe(output, hide_index=True, width="stretch")
+    else:
+        st.dataframe(output, hide_index=True, width="stretch")
+        idx = st.selectbox("Inspect result", range(len(findings)), format_func=lambda i: f"{i + 1} · {findings[i].subject}",
+                           key=f"ops_detail_{digest}")
+        focus = findings[idx]
+        st.text(f"{focus.status} · {focus.evidence}\n{focus.action}\n{focus.check}")
     report = [dict(source=label, review=spec.name, owner=spec.owner, **row, guide=source.citation(key)) for row in output]
     locked = policy.is_read_only() or bool(st.session_state.get("pending"))
     if not sample and spec.mode != "Records only":
@@ -192,7 +254,7 @@ def render():
     st.download_button("Download review CSV", write_csv(report[0], report), f"review-{key}.csv", "text/csv")
     _ai(key, rows, findings, digest, locked)
     if sample:
-        _demo(key, findings, locked)
+        _demo(key, findings, locked, name)
     else:
         with st.expander("Verify a follow-up snapshot"):
             st.caption("Use matching identifiers and the same CSV format. A status change isn't proof of approval.")

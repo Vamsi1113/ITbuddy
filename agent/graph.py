@@ -43,6 +43,8 @@ class State(TypedDict, total=False):
     original_request: str  # what the user typed, before a follow-up was made standalone
     understood: str        # one line telling the user what Tobi understood (only when the message needed working out)
     followup: str          # a clicked option: "exact" (use as is) | "choice" (an answer to Tobi's question)
+    previous_step: dict    # last structured prompt in this UI session, never parsed from model text
+    journey: dict          # only the next turn may continue this conversation
     choices: list          # the clickable options under the reply (see agent/choices.py)
     chat_text: str         # the reply as shown next to those options (without a list the buttons repeat)
     window_before: dict    # the windows on screen just before the plan opened something
@@ -148,6 +150,42 @@ def _worth_understanding(request: str) -> bool:
         return True
 
 
+def _walkthrough(state, request):
+    from agent import wifi
+    from agent.operations import onboarding
+    previous = state.get("previous_step") or {}
+    runner = None
+
+    def check(tool):
+        nonlocal runner
+        if runner is None:
+            audit.start_task(state["task_id"], request)
+            runner = _runner(state, "network")
+        try:
+            return _run(runner, tool)
+        except PolicyError:
+            return {"ok": False}
+
+    reply = wifi.handle(request, previous, check)
+    agent = "network"
+    if not reply:
+        agent = "howto"
+        reply = onboarding.handle(request, previous)
+    if not reply:
+        return None
+    if runner is None:
+        audit.start_task(state["task_id"], request)
+    if "ticket_spec" in reply:
+        proposal = _ticket_proposal(state, *reply["ticket_spec"], diagnosis="This asks IT to review Wi-Fi access. "
+                                    "Submitting it won’t grant access automatically.")
+        reply = {"proposal": proposal}
+        agent = "it_request"
+    else:
+        reply["outcome"] = "chat"
+    audit.log_event(state["task_id"], "route", agent=agent, detail="guided support")
+    return {**reply, "agent": agent, "original_request": request, "tool_calls": runner.calls_made if runner else 0}
+
+
 def route_node(state: State) -> dict:
     task_id = state["task_id"]
     request, secret_found = redact(state["request"])
@@ -155,6 +193,10 @@ def route_node(state: State) -> dict:
     original = request
     history = state.get("history") or []
     followup = state.get("followup")
+    if not secret_found and not policy.sensitive_reason(request):
+        reply = _walkthrough(state, request)
+        if reply:
+            return reply
     request = router.ticket_followup(request, history)
     # Answer capability questions before a rewrite or Autopilot can propose an action.
     reply = capabilities.reply(request, history)
@@ -417,6 +459,10 @@ def _service_desk(state: State) -> dict:
     choice = router.ticket_query(state["request"]) or specialists.intake(state["request"])
     audit.log_event(state["task_id"], "proposal", agent="it_request", detail=choice)
     runner = _runner(state)
+    if choice["action"] == "need_reason":
+        return {"outcome": "chat", "question": "What would you use Copilot for? Include the business reason in "
+                "your request so the approver can review it.", "choices": [
+                    choices.fill("Add my business reason", "Draft a ticket for my Copilot access because ")]}
     if choice["action"] == "create":
         return {"proposal": _ticket_proposal(state, choice["title"], choice["summary"],
                                              choice["category"], choice["priority"])}

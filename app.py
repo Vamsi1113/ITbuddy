@@ -211,6 +211,7 @@ def finish(result: dict, steps: list[str]) -> None:
             "comparison": state.get("comparison"), "steps": steps, "task_id": result["task_id"],
             "basis": state.get("basis") or [],
             "choices": state.get("choices") or [], "chat_text": state.get("chat_text"),
+            "journey": state.get("journey"),
         })
         st.session_state.pending = None
 
@@ -292,6 +293,7 @@ def chat_page() -> None:
                     if st.button(example, key=f"chip_{g}_{i}", width="stretch"):
                         prompt = example
     if prompt:
+        previous = st.session_state.messages[-1] if st.session_state.messages else {}
         st.session_state.live_feed = []           # a new task starts a new live view
         st.session_state.messages.append({"role": "user", "content": prompt})
         render_message(st.session_state.messages[-1], len(st.session_state.messages) - 1)
@@ -299,7 +301,7 @@ def chat_page() -> None:
             result, steps = run_with_status(
                 "Starting", lambda cb: runner.start(
                     get_graph(), prompt, cb, mode="autopilot" if st.session_state.get("autopilot") else None,
-                    history=chat_history(), followup=followup), None, dock)
+                    history=chat_history(), followup=followup, journey=previous.get("journey")), None, dock)
         finish(result, steps)
         st.rerun()
 

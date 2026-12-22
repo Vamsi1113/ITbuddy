@@ -217,6 +217,36 @@ def seat_for(*names: str) -> dict:
     return {}
 
 
+def assigned_seat() -> dict:
+    """A local directory snapshot, then a device mapping or saved desk. Never infer allocation from IP."""
+    sites = odc_catalogue()
+
+    def location(row, source):
+        if isinstance(row, dict) and row.get("odc") in sites:
+            return {k: str(row.get(k) or "") for k in ("odc", "floor", "seat")} | {"source": source}
+        return {}
+
+    domain, user = os.getenv("USERDOMAIN"), os.getenv("USERNAME")
+    filename = cfg("organisation", "user_seats_file", default="")
+    if domain and user and filename:
+        login = f"{domain}\\{user}".casefold()
+        try:
+            with (ROOT / filename).open(encoding="utf-8-sig", newline="") as f:
+                rows = [row for row in csv.DictReader(f) if (row.get("login") or "").strip().casefold() == login]
+            # An existing export is authoritative. Never substitute a sample for a missing employee.
+            return location(rows[0], "local directory") if len(rows) == 1 else {}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, csv.Error):
+            return {}
+    env = environment()
+    device = env.get("client_name") if env["kind"] in ("avd", "remote_desktop") else env.get("computer")
+    override = os.getenv("ITBUDDY_ODC") or cfg("organisation", "odc_override")
+    return (location({"odc": override}, "configured office") or
+            location(seat_for(device), "device seat list") or location(load_profile(), "saved location") or
+            location(cfg("organisation", "wifi_demo_seat"), "demo seat"))
+
+
 # ------------------------------------------------------------------------------------------------ user groups
 def user_groups(max_age: float = 600) -> list[str]:
     """Security group names of the signed-in user (cached 10 minutes). Empty when they cannot be read."""

@@ -214,6 +214,10 @@ desktop:
 organisation:
   odc_override: ""              # force one ODC for this PC (kiosks, testing); empty = detect
   seats_file: "organisation/seats.csv"   # computer (or remote PC) name -> ODC, floor, seat
+  # Optional local directory export: login,odc,floor,seat. Match DOMAIN\username exactly.
+  user_seats_file: "data/user_seats.csv"
+  # Fictional fallback on this demo PC only. Set to {} for an unassigned user outside the demo.
+  wifi_demo_seat: {odc: HYD-ODC-2, floor: "3", seat: "3-B-17"}
   # Using ANOTHER ODC's printers: how to ask, who approves. Each ODC can override it with outside_printer_access
   # (mode: request | not_possible). SAMPLE values.
   printer_access:
@@ -248,6 +252,7 @@ organisation:
             colour: false, accepts: [pdf, docx, xlsx, pptx, txt, png, jpg], max_pages: 100, secure_release: true }
       wifi:
         corporate: ["HYD2-Corp"]
+        visiting_staff: allowed    # sample policy for managed staff laptops with a valid certificate
         guest: ["HYD2-Guest"]
         notes: "Company laptops use HYD2-Corp (certificate sign-in). Personal phones may use HYD2-Guest only."
       vpn:
@@ -272,6 +277,7 @@ organisation:
             approval: "Every print job needs your project manager's approval (ServiceNow request)" }
       wifi:
         corporate: ["PUN1-Secure"]
+        visiting_staff: request    # sample policy, other supported values are allowed and blocked
         guest: []
         notes: "Pune ODC 1 has no guest Wi-Fi. Client network rules apply: only company devices on PUN1-Secure."
       vpn:

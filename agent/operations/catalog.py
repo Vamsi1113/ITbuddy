@@ -128,8 +128,8 @@ REVIEWS = {
 def convert(kind, value):
     text = str(value).strip() if value is not None else ""
     if kind == "id":
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", text):
-            raise ValueError("Use a short alias with letters, digits, dots, underscores or hyphens.")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,39}", text) or "  " in text:
+            raise ValueError("Use a short alias with letters, digits, single spaces, dots, underscores or hyphens.")
         return text
     if kind in ("yn", "yn?") or "/" in kind:
         allowed = {"yn": "yes/no", "yn?": "yes/no/unknown"}.get(kind, kind)

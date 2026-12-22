@@ -2,10 +2,24 @@
 
 TOBI can analyze records from a file or a table without connecting to an enterprise system. These reviews belong to the existing assistant. No new department agents or background jobs run.
 
+## Chat walkthroughs
+
+**Office Wi-Fi** — Say “My Wi-Fi isn’t connecting.” Confirm the suggested desk to check this PC, choose **At home** for an offsite check, or choose **Different location** and enter a city and ODC. A visit lasts only for the current conversation. TOBI never changes the assigned seat or grants Wi-Fi access. In a remote desktop, check Wi-Fi on the physical laptop.
+
+The sample starts at Hyderabad ODC 2, seat 3-B-17 when there is no local assignment. To try a restricted visit, select Pune ODC 1, then **Temporary access** and type “5 days” or choose **Permanent access**. Review the location, network and duration. **Decline the approval to test without submitting.** Approval sends an access ticket to the configured desk (currently a ServiceNow incident). IT still decides whether to grant access.
+
+The rules in `config.yaml` are examples. In each office’s `wifi` section, `visiting_staff` can be `allowed` for managed employee laptops, `request` for approval, or `blocked`. A missing rule never implies permission. Personal devices follow the separate guest rule. The Hyderabad example allows managed employee laptops with a valid certificate. Pune requires prior approval and has no guest network.
+
+For a local directory export, use the Git-ignored `data/user_seats.csv` with the header `login,odc,floor,seat` and one row per Windows login, for example `EXAMPLE\employee,HYD-ODC-2,3,3-B-17`. Use only authorized records on this PC. An existing file takes precedence. Missing or duplicate matches prompt for location. Without the file, TOBI checks configured overrides, the device seat list and the saved location, then the clearly labelled sample. Set `organisation.wifi_demo_seat` to `{}` outside the demo. This lookup does not query live Entra or verify an individual network entitlement.
+
+**Onboarding** — Ask “I just joined” for a personal checklist. Use **Next**, **Back**, or **Finish**, or ask about Teams or Copilot directly. Each step shows one check and guidance. TOBI can prepare a personal access ticket for approval.
+
+The optional employee directory in `demo/TOBI Enterprise Data` stays on the demo PC. With it installed, try “Show onboarding for Ananya Rao” for an employee example. Demo drafts stay local. **Full profile** shows the original summary. In **Tobi Hub → Operations**, select **Joiner group access** or **Asset allocation**, choose an employee and use **Onboarding step**. Without the directory, the personal checklist and built-in synthetic reviews still work.
+
 ## Try a review
 
 1. Open **Tobi Hub → Operations** or ask TOBI **Show an example of asset allocation** and choose **Open this review in Tobi Hub**.
-2. Select **Synthetic example**. The first asset example compares two available laptops and a third that already has a custodian. The proposed reservation should be LT-17. Inspect the evidence and expand **Review guide and source**.
+2. Select **Synthetic example**. The built-in example proposes LT-17. With the optional fictional TCS snapshot installed, choose a joiner to check their office stock or try **Show demo joiner group access for Ananya Rao** in chat.
 3. For an AI workflow, select a proposal. **Approve simulation** substitutes the displayed fictional observations into a fresh copy of the sample and runs the checks again. **Decline simulation** leaves the example unchanged. The evidence download identifies the simulation. You can repeat it to compare alternatives.
 4. For a real review, choose **Enter or import my records**. Download the header template or enter rows in the grid. Use the supplied aliases, field names and allowed values. The review updates locally. Download the CSV before switching reviews or leaving the page.
 5. **Prepare an owner handoff** shows the proposed action and the check to request. Record an existing case or decision reference if available. Export the review to keep those notes. An entered reference does not establish approval or trigger an external action.
@@ -16,7 +30,7 @@ A synthetic approval has no effect on identity, inventory, hardware, invoices, s
 ## Data boundaries
 
 - Keep the single-user Hub private on the Windows test machine. Enter approved, minimized records only in **Operations**. Ordinary chat uses TOBI's existing memory, audit and model settings.
-- UTF-8 CSV with a header and commas, up to 512 KB and 500 data rows. Use short non-sensitive aliases instead of names, email addresses, log messages, credentials or internal links. Each alias begins with a letter or digit and permits dots, hyphens and underscores. Use consistent spelling and case across files.
+- UTF-8 CSV with a header and commas, up to 512 KB and 500 data rows. Use short non-sensitive aliases instead of names, email addresses, log messages, credentials or internal links. Each alias begins with a letter or digit and permits single spaces, dots, hyphens and underscores. Use consistent spelling and case across files.
 - Use one currency, one unit and comparable periods per analysis. Enter decimal values without thousands separators or currency symbols. Use percentage points, for example 5 for five percent. Fixed amounts are applied once. The Hub does not convert exchange rates.
 - Session records are excluded from chat, ticket history, the knowledge base and training examples. Switching modes, changing reviews or clearing records discards working edits. Export before leaving. Protect downloaded records like the original input.
 - **Ask Nemotron for a second opinion** is optional for up to 40 input rows. Review the exact evidence preview first. Temporary aliases, categories and qualitative signals may still reveal sensitive patterns. Only the explicit send button submits the preview and general review instructions to the configured NVIDIA model. No precise financial or telemetry values, input IDs or decision references are sent by this path. Model advice is displayed as text and cannot execute tools. If the model is unavailable, local results remain available.

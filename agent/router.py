@@ -106,6 +106,24 @@ def ticket_query(request: str) -> dict | None:
         return {"action": "create", "title": " ".join(description.split())[:120], "summary": description[:800],
                 "category": "incident", "priority": "P3"}
     text = " ".join(request.lower().split()).strip("?.! ")
+    service = re.fullmatch(r"(?:please )?(?:raise|create|open|draft|submit) (?:an? )?(?:servicenow )?"
+                           r"(?:access )?(?:ticket|request)(?: in servicenow)? for (?:my )?"
+                           r"(?:microsoft (?:365 )?)?(teams|copilot)(?: access| licen[cs]e)?"
+                           r"(?: (?:because|for|to) (.+))?", text)
+    if service and not re.search(r"\b(?:demo|on behalf|someone|another user)\b", text):
+        product = "Microsoft Teams" if service[1] == "teams" else "Microsoft 365 Copilot"
+        reason = service[2]
+        if reason:
+            from agent.operations import demo
+            if demo.named_employee(reason):
+                return None
+        if service[1] == "copilot" and not reason:
+            return {"action": "need_reason"}
+        details = f"Please review my access to {product}."
+        if reason:
+            details += f"\nBusiness need\n{reason[:500]}"
+        return {"action": "create", "title": f"{product} access", "category": "access_request",
+                "priority": "P3", "summary": details}
     match = _LIST_REQUEST.fullmatch(text)
     if match and (match["filters"] or match["source"] or text.startswith(("show ", "list ", "fetch ", "get "))):
         filters = match["filters"].replace("service now", "servicenow").split()
