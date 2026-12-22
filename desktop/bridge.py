@@ -50,10 +50,10 @@ def for_the_guide(text: str, history=None) -> bool:
     ("open msword", "install zoom"). Anything unclear goes to the guide too, which hands real new requests back."""
     t = text.replace("’", "'")
     from agent.specialists import COMPUTER_USE
-    from agent import capabilities, desktop_requests, operations, router, wifi
-    if wifi.starts(t) or re.search(r"\b(?:onboarding|new joiner|just joined)\b", t, re.I):
+    from agent import capabilities, desktop_requests, operations, router, wifi, meetings
+    if meetings.intent(t.lower()) or wifi.starts(t) or re.search(r"\b(?:onboarding|new joiner|just joined)\b", t, re.I):
         return False
-    if (router.ticket_query(t) or capabilities.reply(t, history) or capabilities.asks_about_features(t)
+    if (desktop_requests.manual_help(t) or router.ticket_query(t) or capabilities.reply(t, history) or capabilities.asks_about_features(t)
             or desktop_requests.pick(t, history) or operations.match(t)):
         return False
     if _ABOUT_SCREEN.search(t) or COMPUTER_USE.TELLING.search(t):
@@ -122,9 +122,32 @@ class Api:
         self._note_unread()
         self._push(type="notice", text=text)
 
+    def _ticket_notice(self, text, ticket):
+        from agent.ticket_followup import context, options
+        # Buttons carry a specific reference. Never redirect another ongoing conversation.
+        with self._lock:
+            current = self._journey or {}
+            if not self._busy and current.get("flow") == "ticket" and current.get("ref") != ticket["ref"]:
+                self._journey = {"flow": "ticket_picker"}
+            elif not self._busy and (not current or current.get("flow") == "ticket"):
+                self._journey = {**context(ticket), "notice": True}
+        self._note_unread()
+        self._push(type="notice", text=text, choices=options(ticket))
+
     def _reminder(self, text, choices):
         self._note_unread()
         self._push(type="notice", text=text, reminder=True, choices=choices)
+
+    def _meeting_notice(self, text):
+        self._push(type="notice", text=text, meeting=True)
+        try:
+            import winsound
+            winsound.MessageBeep()
+        except (ImportError, OSError, RuntimeError):
+            pass
+        if not self._visible:
+            self._note_unread()
+            self.show_chat()
 
     def _start_background(self) -> None:
         """The ticket watcher and the SharePoint SOP sync. Both stay quiet until their connector is set up."""
@@ -134,7 +157,10 @@ class Api:
         if getattr(self, "_watchers", None):
             return
         from agent.care import Reminders
-        self._watchers = [Watcher(self._notify), SopSync(), DriveSync(), Reminders(self._reminder)]
+        from agent.meeting_reminders import MeetingReminders
+        self._ticket_watcher = Watcher(self._notify, on_ticket=self._ticket_notice)
+        self._watchers = [self._ticket_watcher, SopSync(), DriveSync(), Reminders(self._reminder),
+                          MeetingReminders(self._meeting_notice)]
         for w in self._watchers:
             w.start()
 
@@ -174,8 +200,22 @@ class Api:
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "empty"}
+        from agent.cleanup import PICK
+        if text in PICK:
+            from tools.cleanup import picked_folder
+            selected = picked_folder(self._window)
+            if not selected:
+                self._push(type="done", outcome="chat", report="Okay, I haven’t scanned another folder.")
+                return {"ok": True}
+            self._journey = {"flow": "picked_folder", "ref": selected}
+            return self._request(text, followup)
         g = self._guide
         if g is not None and g.active:
+            from agent.cleanup import guide_request
+            action = guide_request(text, getattr(g, "offered_temp", False))
+            if action:
+                g.quiet_stop()
+                return self._request(action, followup)
             said = _GUIDE_WORDS.match(text)
             if said:                                     # "next", "I'm stuck", "stop" while guiding: a guide command
                 self._memory.add("user", text)
@@ -269,13 +309,18 @@ class Api:
                 if result["status"] == "needs_approval":
                     self._push(type="approval", task_id=result["task_id"], approval=result["approval"])
                     a = result["approval"] or {}
-                    self._memory.add("assistant", f"{a.get('diagnosis', '')}\nI proposed: {a.get('summary', '')} "
-                                                  "(waiting for the user's approval)")
+                    if not a.get("cleanup"):
+                        self._memory.add("assistant", f"{a.get('diagnosis', '')}\nI proposed: {a.get('summary', '')} "
+                                                      "(waiting for the user's approval)")
                     self._note_unread()
                 else:
                     state = result["state"]
                     self._journey = state.get("journey")
-                    self._memory.add("assistant", state.get("report", ""))
+                    if (self._journey or {}).get("watch") and getattr(self, "_ticket_watcher", None):
+                        self._ticket_watcher.track(self._journey["ref"], self._journey["status"],
+                                                   self._journey.get("last_comment"))
+                    if (self._journey or {}).get("flow") not in ("calendar", "folder_review"):
+                        self._memory.add("assistant", state.get("report", ""))
                     self._push(type="done", task_id=result["task_id"], outcome=state.get("outcome"),
                                report=state.get("chat_text") or state.get("report", ""),
                                choices=state.get("choices") or [], comparison=state.get("comparison") or [],

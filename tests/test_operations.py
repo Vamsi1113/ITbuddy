@@ -3,7 +3,7 @@ import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
 from agent import graph, llm, operations, runner
-from agent.operations import REVIEWS, analyze, guide
+from agent.operations import REVIEWS, analyze, demo, guide
 from agent.operations.catalog import read_csv, write_csv
 from agent.operations.review import advice, compare, packet, simulate
 from safety import policy
@@ -94,14 +94,16 @@ def test_desktop_link_is_allowlisted(monkeypatch):
 
 @pytest.mark.parametrize("key", [k for k, s in REVIEWS.items() if s.mode == "AI"])
 def test_approval_is_local_and_sample_only(key, monkeypatch):
-    spec = REVIEWS[key]
-    data = spec.sample()
+    def records():
+        return demo.records(key) if demo.available() else REVIEWS[key].sample()
+
+    data = records()
     i = next(i for i, r in enumerate(analyze(key, data)) if r.change)
     with pytest.raises(PermissionError):
         simulate(key, i, False)
-    demo = simulate(key, i, True)
-    assert demo["source"] == "Synthetic simulation" and demo["before"] != demo["after"]
-    assert spec.sample() == data
+    result = simulate(key, i, True)
+    assert result["source"] == "Synthetic simulation" and result["before"] != result["after"]
+    assert records() == data
     monkeypatch.setattr(policy, "is_read_only", lambda: True)
     with pytest.raises(PermissionError):
         simulate(key, i, True)
@@ -224,3 +226,66 @@ def test_hub_operations_interaction():
     next(b for b in app.button if b.label == "Clear records").click().run(timeout=15)
     assert len(app.file_uploader) == 1 and not app.exception
     assert "ops_decisions" not in app.session_state
+
+
+def test_fictional_workforce_and_handoffs(local_demo_snapshot):
+    import hub
+    import io
+    import zipfile
+    employees = demo.register("Employees")
+    laptops = {a["asset_tag"]: a for a in demo.register("Laptops")}
+    devices = {a["asset_tag"]: a for a in demo.register("Devices")}
+    assert len(employees) == len({p["name"] for p in employees}) == len({p["employee_id"] for p in employees}) == 60
+    assert len(laptops) == 72 and len(devices) == 58
+    assert len({p["department"] for p in employees}) == 6
+    assert len({p["business_unit"] for p in employees}) == 4
+    assert len({a["model"].split()[0] for a in laptops.values()}) == 5
+    tickets = {}
+    for service in ("ServiceNow", "Jira"):
+        assert len(hub.parse_export(demo.FILES[service].read_bytes(), service.lower())) == 30
+        tickets.update({t["ref"]: t for t in demo.register(service)})
+    assert len(tickets) == 60
+    for p in employees:
+        ticket = tickets[p["request"]]
+        assert (ticket["employee_id"], ticket["requester"], ticket["office"]) == (p["employee_id"], p["name"], p["office"])
+        if p["asset_tag"]:
+            a = laptops[p["asset_tag"]]
+            assert (a["custodian"], a["employee_id"], a["model"]) == (p["name"], p["employee_id"], p["entitlement_model"])
+            assert devices[p["asset_tag"]]["assigned_to"] == p["name"]
+        else:
+            assert p["status"] == "Preboarding"
+    for key in REVIEWS:
+        assert demo.records(key) == read_csv(key, demo.FILES[key].read_bytes())
+    with zipfile.ZipFile(io.BytesIO(demo.archive())) as bundle:
+        assert len(bundle.namelist()) == len(demo.FILES) + 2
+        assert bundle.testzip() is None
+
+
+def test_named_joiner_never_uses_another_persons_stock(local_demo_snapshot):
+    for person in demo.people("stock"):
+        name = person["name"]
+        findings = analyze("stock", demo.records("stock", name))
+        assert all(person["office"] in f.subject for f in findings)
+        assert sum(bool(f.change) for f in findings) == (not person["asset_tag"])
+        if person["asset_tag"]:
+            assert any(f.status == "Recorded" and f.subject == person["asset_tag"] for f in findings)
+    report, _ = operations.chat("groups", "Show demo joiner group access for Ananya Rao")
+    assert all(v in report for v in ["Ananya Rao", "BI-Readers", "AP-Review", "Propose", "Recorded", "Hold"])
+    assert "E17" not in report and "Rohan Kulkarni" not in report
+    report, _ = operations.chat("build", "Show demo device provisioning for Ananya Rao")
+    assert "no fictional" in report
+    report, _ = operations.chat("stock", "Show demo asset allocation for Dia Banerjee")
+    assert "Apple MacBook Pro" in report and "Hyderabad" not in report
+
+
+def test_demo_profile_and_fleet_have_no_side_effects(monkeypatch, local_demo_snapshot):
+    monkeypatch.setattr(llm, "ask_json", lambda *a, **k: pytest.fail("model call"))
+    for text, expected in (("Show demo profile for Ananya Rao", ["RITM4058701", "Asset Desk", "Awaiting allocation"]),
+                           ("Which laptops are available for new joiners in the TCS demo?", ["12 laptops", "Apple", "Dell"]),
+                           ("Show demo profile for Ishaan Mehta", ["TCS-BLR-LT-4171", "Compliant", "Lenovo"])):
+        state = runner.start(graph.build_graph(MemorySaver()), text, mode="autopilot")["state"]
+        assert state["outcome"] == "chat" and state["tool_calls"] == 0
+        assert all(t in state["report"] for t in expected)
+    for person in demo.register("Employees"):
+        assert person["request"] in demo.profile(person)
+    assert operations.match("Show my employee profile") is None

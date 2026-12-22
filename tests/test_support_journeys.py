@@ -141,6 +141,10 @@ def test_single_image_is_previewed_and_requires_approval(monkeypatch):
     assert not sent
     assert "SecretPass123" not in visual_help.explain(preview, approved=True)
     assert sent == [preview]
+    with pytest.raises(PermissionError):
+        visual_help.explain(preview, diagram=True)
+    assert "SecretPass123" not in visual_help.explain(preview, approved=True, diagram=True)
+    assert sent.pop() == preview
     monkeypatch.setattr(llm, "provider", lambda: "bedrock")
     with pytest.raises(ValueError):
         visual_help.explain(preview, approved=True)

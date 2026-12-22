@@ -18,9 +18,34 @@ def _drive(graph, payload, task_id: str, on_status: Callable[[dict], None] | Non
             on_status(chunk)
     snapshot = graph.get_state(config)
     pending = [i for task in snapshot.tasks for i in task.interrupts]
+    state = dict(snapshot.values)
     if pending:
-        return {"status": "needs_approval", "task_id": task_id, "approval": pending[0].value}
-    return {"status": "done", "task_id": task_id, "state": snapshot.values}
+        card = dict(pending[0].value)
+        plan = state.get("proposal") or {}
+        if plan.get("fix") in ("recycle_reviewed_copy", "clean_personal_temp"):
+            card["cleanup"] = plan["fix"]
+        if plan.get("fix") == "recycle_reviewed_copy":
+            from agent.cleanup import pair_text, review_data
+            args = plan["steps"][0]["args"]
+            data = review_data(args["review"])
+            if data:
+                card["diagnosis"] = pair_text(data, args["index"]) + "\n\n" + card["diagnosis"]
+        if plan.get("fix") == "calendar_remind":
+            from connectors import gcal
+            args = plan["steps"][0]["args"]
+            event = gcal.selected(args["ref"], args["index"])
+            if event:
+                card["say"] = f"Remind you about {event['title']}?"
+                card["what_changes"] = event["title"] + "\n\n" + card["what_changes"]
+        return {"status": "needs_approval", "task_id": task_id, "approval": card}
+    journey = state.get("journey") or {}
+    if journey.get("flow") == "folder_review" and not journey.get("completed"):
+        from agent.cleanup import render
+        state["report"] = state["chat_text"] = render(journey)
+    if journey.get("flow") == "calendar" and journey.get("ref"):
+        from agent.meetings import render
+        state["report"] = state["chat_text"] = render(journey)
+    return {"status": "done", "task_id": task_id, "state": state}
 
 
 def start(graph, request: str, on_status=None, task_id: str | None = None, mode: str | None = None,

@@ -120,6 +120,9 @@ def create_ticket(title: str, summary: str, *, category: str = "incident", prior
         out["system"] = provider.name
         if sent.get("ref"):
             out.update(ref=sent["ref"], external_ref=sent["ref"], url=sent.get("url", ""), status=sent.get("status", ""))
+            if "description_verified" in sent:
+                out["description_verified"] = sent["description_verified"]
+                out["priority"] = sent.get("priority") or priority
         else:
             out.update(sync_error=sent["sync_error"], delivery_unknown=sent["delivery_unknown"])
     return out
@@ -139,6 +142,16 @@ def sync_pending() -> int:
         if p is not None and _send(r["id"], p).get("ref"):
             done += 1
     return done
+
+
+def open_followup(ref: str) -> str | None:
+    """Include queued and unconfirmed submissions in the duplicate check."""
+    prefix = f"Follow-up to {ref} — "
+    with _lock, _connect() as conn:
+        row = conn.execute("SELECT id,external_ref FROM tickets WHERE requester=? AND external_system='servicenow' "
+                           "AND status NOT IN ('resolved','closed') AND substr(title,1,?)=? ORDER BY id DESC LIMIT 1",
+                           (getpass.getuser(), len(prefix), prefix)).fetchone()
+    return (row["external_ref"] or ticket_ref(row["id"])) if row else None
 
 
 def open_external() -> list[dict]:
@@ -256,7 +269,7 @@ def list_my_tickets(status: str = "all", scope: str = "all", offset: int = 0) ->
     offset = max(0, offset)
     for row in rows[offset:offset + 8]:
         item = {k: row[k] for k in ("ref", "status", "priority")}
-        item.update(title=row["title"][:60], created=row["created"][:16].replace("T", " "),
+        item.update(title=row["title"][:110], created=row["created"][:16].replace("T", " "),
                     system=hub.NAMES[row["source"]])
         if row["origin"] in ("Saved copy", "Delivery pending", "Check delivery"):
             item["status"] += " (" + row["origin"] + ")"
@@ -304,6 +317,10 @@ def get_ticket(ticket: str) -> dict:
             out["assigned_to"] = live["assigned_to"]
         if live.get("resolution"):
             out["resolution"] = live["resolution"]
+    if row.get("external_system") == "servicenow" and not out.get("description") and row.get("summary"):
+        from safety.redact import redact
+        out["description"] = redact(row["summary"])[0]
+        out["local_description"] = True
     return out
 
 
@@ -324,7 +341,8 @@ def raise_ticket(title: str, summary: str, priority: str = "P3", category: str =
         return {"ok": False, "error": "The ticket destination changed. Please review the ticket again."}
     t = create_ticket(title, summary, priority=priority or "P3", category=category, backend=backend,
                       work_notes=work_notes, task_id=task_id)
-    return {"ok": True, **{k: t[k] for k in ("ref", "local_ref", "priority", "system", "url", "sync_error", "delivery_unknown") if t.get(k)}}
+    return {"ok": True, **{k: t[k] for k in ("ref", "local_ref", "priority", "system", "url", "sync_error",
+                                            "delivery_unknown", "description_verified") if k in t}}
 
 
 @tool("it_request", R1, "Add a comment to one of the user's tickets (more details, an answer to IT's question, "

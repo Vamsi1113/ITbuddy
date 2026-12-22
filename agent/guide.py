@@ -278,6 +278,7 @@ class GuideSession:
         self._known: set = set()              # windows that were there already (so a new dialog stands out)
         self._told = ""                       # what the user just wrote to the guide
         self._asked_at = 0.0                  # when Tobi last asked the user something
+        self.offered_temp = False
         self.title = title or PLAYBOOKS.get(flow, {}).get("title") or _short_title(goal)
         self.context: tuple[str, str] = ("", "")     # the SOP, knowledge base or web help the steps follow
         self.push, self.on_end = push, on_end
@@ -366,6 +367,20 @@ class GuideSession:
 
     def _decide(self, page: dict, stuck: bool = False, told: str = "", popup: bool = False, asked: bool = False) -> dict:
         """The next step. {"quiet": True} when there is nothing new worth saying."""
+        words = " ".join(item.get("name", "") for item in page.get("items") or []).casefold()
+        storage_page = (("temporary files" in words and any(s in words for s in
+                         ("remove files", "storage sense", "cleanup recommendations", "cleanup system files")))
+                        or ("remove files" in words and "cleanup system files" in words))
+        settings = "settings" in ((page.get("title") or "") + " " + self.title).casefold() or self.flow == "settings"
+        was_offered = self.offered_temp
+        self.offered_temp = bool(settings and storage_page and not popup and not told)
+        if self.offered_temp:
+            from agent.cleanup import TEMP_BUTTON, COPY_BUTTON
+            if was_offered and not (asked or stuck or alerts(self._new_items(page))):
+                return {"quiet": True}
+            return {"say": "I can check your own temporary files and clean them after you approve. "
+                           "I won’t click Remove files in Settings because those selections can include Downloads. "
+                           "Would you like a preview?", "choices": [TEMP_BUTTON, COPY_BUTTON]}
         asked = asked or stuck or bool(told)
         step = None if (stuck or told or popup) else playbook_step(self.flow, page)
         if step is None:
@@ -424,7 +439,7 @@ class GuideSession:
         idle = float(cfg("guide", "idle_seconds", default=45))
         self._wait_for = max(idle, float(step.get("wait") or 0))      # how long this step should take the user
         status = "done" if step.get("done") else "blocked" if step.get("blocked") else "active"
-        buttons = None
+        buttons = step.get("choices")
         if status == "blocked":
             from agent import choices
             buttons = [choices.ticket(self.goal)]
@@ -581,7 +596,7 @@ class GuideSession:
                     if self.step >= max_steps:
                         reason = "steps"
                         break
-                elif (self.step and not self._nudged and last_status == "active"
+                elif (self.step and not self._nudged and not self.offered_temp and last_status == "active"
                       and time.monotonic() - max(self._last_step_at, last_change_at) >= self._wait_for and not busy(page)):
                     # the user has not moved since the last step: check in once, as a plain question
                     self._nudged = True

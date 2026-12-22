@@ -307,45 +307,61 @@ def close_window(name: str, what: str = "app", tab: str = "") -> dict:
     return out
 
 
+TAB_HELP = ("I couldn’t confirm which tab to close. Click the × on the tab itself, "
+            "or select it and press Ctrl+W. Your other tabs will stay open.")
+
+
 def _browser_window(browser: str, tab: str) -> dict | None:
     wanted = {BROWSERS[b] for b in BROWSERS if browser and b in browser.lower()} or set(BROWSERS.values())
     wins = [w for w in open_windows() if w["process"].lower() in wanted]
-    if tab:
-        showing = [w for w in wins if tab.lower() in w["title"].lower()]
-        if showing:
-            return showing[0]
-    return wins[0] if wins else None
+    showing = [w for w in wins if tab and tab.casefold() in w["title"].casefold()]
+    if len(showing) == 1:
+        return showing[0]
+    return wins[0] if len(wins) == 1 else None
+
+
+def _matching_tab(items, tab):
+    names = (tab.casefold(),)
+    if tab.casefold() in ("password reset", "reset password", "reset my password", "reset your password"):
+        names = ("password reset", "reset password", "reset your password", "reset my password")
+    matches = [t for t in items if (any(name in t.window_text().casefold() for name in names)
+                                   if tab else t.is_selected())]
+    return matches[0] if len(matches) == 1 else None
 
 
 def close_tab(browser: str, tab: str = "") -> dict:
-    """Close one tab: the named one (found among the browser's tabs) or the one that is showing."""
+    """Use only a unique browser tab. Never close a window or retry an uncertain keystroke."""
+    failure = {"ok": False, "error": TAB_HELP}
     w = _browser_window(browser, tab)
     if w is None:
-        return {"ok": False, "error": "I can't see a browser window open, so there is no tab to close.", "not_open": True}
+        return failure
     from pywinauto import Desktop, keyboard
-    win = Desktop(backend="uia").window(handle=w["hwnd"])
     try:
+        win = Desktop(backend="uia").window(handle=w["hwnd"])
         if win.is_minimized():
             win.restore()
         win.set_focus()
+        items = win.descendants(control_type="TabItem")
+        target = _matching_tab(items, tab)
+        if target is None or not target.window_text().strip():
+            return failure
+        title = target.window_text()
+        if not target.is_selected():
+            target.select()
+            time.sleep(.3)
+        # Focus, tab selection and the native window title must agree immediately before Ctrl+W.
+        if (not target.is_selected() or title != target.window_text()
+                or title.casefold() not in win.window_text().casefold()
+                or _user32.GetForegroundWindow() != w["hwnd"]):
+            return failure
+    except Exception:
+        return failure
+    try:
+        keyboard.send_keys("^w")
+        time.sleep(.6)
+        if (not win.exists(timeout=.2) or len(win.descendants(control_type="TabItem")) < len(items)):
+            return {"ok": True, "closed": ["one browser tab"]}
     except Exception:
         pass
-    before = w["title"]
-    if tab and tab.lower() not in before.lower():
-        try:
-            items = [t for t in win.descendants(control_type="TabItem") if tab.lower() in t.window_text().lower()]
-        except Exception:
-            items = []
-        if not items:
-            return {"ok": False, "error": f"I couldn't find a tab called \"{tab}\" in that browser window."}
-        try:
-            items[0].select()
-        except Exception:
-            items[0].click_input()
-        time.sleep(0.4)
-        before = items[0].window_text()
-    if (_user32.GetForegroundWindow() or 0) != w["hwnd"]:
-        return {"ok": False, "error": "I couldn't bring the browser to the front to close the tab. Click on it and ask me again."}
-    keyboard.send_keys("^w")
-    time.sleep(0.6)
-    return {"ok": True, "closed": [f"the tab \"{before[:80]}\""]}
+    return {"ok": False, "error": "I couldn’t confirm the tab closed. Check for a save prompt. "
+            "If the tab is still open, click its ×."}

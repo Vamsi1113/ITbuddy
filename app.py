@@ -221,6 +221,8 @@ def chat_history() -> list[dict]:
     from agent.memory import MAX_TURNS, Conversation
     conv = Conversation(MAX_TURNS)
     for msg in st.session_state.messages[:-1]:
+        if (msg.get("journey") or {}).get("flow") in ("calendar", "folder_review"):
+            continue
         conv.add(msg.get("role", "user"), str(msg.get("content") or ""))
     return conv.turns()
 

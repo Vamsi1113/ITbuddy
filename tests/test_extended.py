@@ -30,7 +30,10 @@ SAMPLE_ARGS = {"status": "all", "host": "www.microsoft.com", "port": 443, "setti
 @pytest.mark.parametrize("name", sorted(n for n, t in TOOLS.items() if t.risk == R0))
 def test_every_read_only_tool_runs_and_stays_short(name):
     spec = TOOLS[name]
-    out = spec.func(**validate_args(spec, {p.name: SAMPLE_ARGS[p.name] for p in spec.params}))
+    args = {p.name: SAMPLE_ARGS[p.name] for p in spec.params}
+    if name == "review_folder_files":
+        args["mode"] = "names"
+    out = spec.func(**validate_args(spec, args))
     assert isinstance(out, dict) and "ok" in out
     assert len(json.dumps(out, default=str)) <= 1500, "tool output must stay short for the local model"
 
@@ -97,6 +100,7 @@ def test_knowledge_base_returns_sourced_text():
 
 
 def test_tickets_roundtrip():
+    assert tickets._provider() is None, "The ticket roundtrip test requires the local desk"
     t = tickets.create_ticket("New keyboard", "Keys are stuck", category="hardware_request", priority="P3", task_id="x")
     assert t["ref"].startswith("ITB-")
     assert tickets.get_ticket(t["ref"])["status"] == "open"

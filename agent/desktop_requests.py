@@ -57,6 +57,72 @@ def _retry_close(history, key):
     return any(_key(part.removeprefix("the ").removeprefix("my ")) == key for part in parts)
 
 
+def tab_request(request):
+    """Treat a tab title only as a lookup string. Never turn it into an account action."""
+    from agent.specialists import COMPUTER_USE
+    from safety import policy
+    text = _text(request)
+    if len(text) > 160 or re.search(r"\b(?:and|then|also|all|ticket|incident)\b|[;&]", text):
+        return None
+    if not re.fullmatch(_PREFIX + r"(?:close|exit|shut) (?:.* )?tab"
+                        r"(?: (?:in|on|from|of) (?:my |the )?(?:google )?(?:chrome|edge|firefox|browser))?"
+                        r"(?: for me| please| now)?", text):
+        return None
+    picked = COMPUTER_USE._close_pick(text)
+    if not picked or picked.get("what") != "tab" or len(picked["tab"]) > 80:
+        return None
+    if policy.sensitive_reason(text) and not re.fullmatch(
+            r"(?:(?:windows|work|account) )?(?:password reset|reset (?:my |your )?password)(?: page)?", picked["tab"]):
+        return None
+    return picked
+
+
+def navigation_only(request):
+    """Decline IT escalation for a routine local command, even when an app isn't supported."""
+    text = _text(request)
+    return (bool(re.match(_PREFIX + r"(?:open|close|quit|dismiss|switch|refresh|reload|scroll|expand|"
+                          r"minimi[sz]e|maximi[sz]e|pin|unpin|go back|zoom in|zoom out)\b", text))
+            and not re.search(r"\b(?:ticket|incident|servicenow|jira|support|request|install|broken|failed|error|"
+                              r"permission|access|denied|password|security|account)\b", text))
+
+
+def manual_help(request):
+    """Handle navigation before interpreting a page title as an account or security action."""
+    text = _text(request)
+    if len(text) > 180 or re.search(r"\b(?:ticket|incident|servicenow|jira)\b", text):
+        return ""
+    command = re.fullmatch(_PREFIX + r"(?:how (?:can|do) i |how to )?(.+)", text)
+    if not command:
+        return ""
+    action = command[1]
+    if re.search(r"\b(?:then|and|also)\b|[;&]", action):
+        return ""
+    if re.fullmatch(r"(?:close|dismiss|exit|shut|x out of) (?:.{0,100} )?(?:tabs?|web ?page|page)"
+                    r"(?: (?:in|on|from|of) (?:my |the )?(?:google )?(?:chrome|edge|firefox|browser))?"
+                    r"(?: for me| please| now)?", action):
+        return ("I can’t close just that tab from here. Click the × on the tab itself, or select it and "
+                "press Ctrl+W. That leaves your other tabs open.")
+    if re.fullmatch(r"(?:reopen|restore|bring back) (?:.* )?tab", action):
+        return "In your browser, press Ctrl+Shift+T to reopen the last tab you closed."
+    if re.fullmatch(r"(?:open|create) (?:a )?new (?:chrome |browser |edge )?tab(?: in (?:chrome|edge))?", action):
+        return "In your browser, click the + beside the tabs or press Ctrl+T."
+    if re.fullmatch(r"(?:reload|refresh) (?:.* )?(?:tab|page)", action):
+        return "Select the tab and press Ctrl+R to refresh it. Save any unfinished entries first."
+    if re.fullmatch(r"(?:minimi[sz]e|maximi[sz]e) (?:this|the|my|current) (?:window|app|browser)", action):
+        return ("Click the dash at the top right of that window to minimize it." if action.startswith("minimi")
+                else "Double-click the window’s title bar to maximize it.")
+    if re.fullmatch(r"(?:dismiss|close) (?:this|that|the) (?:dialog|popup|pop-up|menu)", action):
+        return "Click inside that window and press Esc. If the dialog stays open, choose Cancel."
+    if re.fullmatch(r"switch (?:to )?(?:the )?(?:next|previous) (?:chrome |browser )?tab", action):
+        shortcut = "Ctrl+Shift+Tab" if "previous" in action else "Ctrl+Tab"
+        return f"Click inside your browser and press {shortcut}."
+    if action in ("scroll up", "scroll down", "scroll to the top", "scroll to the bottom"):
+        key = {"scroll up": "Page Up", "scroll down": "Page Down",
+               "scroll to the top": "Ctrl+Home", "scroll to the bottom": "Ctrl+End"}[action]
+        return f"Click inside the page and press {key}."
+    return ""
+
+
 def pick(request: str, history=None) -> dict | None:
     from tools import windows
     text = _text(request)

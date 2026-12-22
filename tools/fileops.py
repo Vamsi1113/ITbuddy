@@ -12,6 +12,31 @@ from pathlib import Path
 from tools.registry import R1, Param, tool
 
 
+def recycle_copy(path: Path) -> None:
+    """Use the Windows recycle operation on local fixed disks only. No permanent-delete fallback."""
+    import pythoncom
+    import win32file
+    from win32com.shell import shell, shellcon
+    if win32file.GetDriveType(path.anchor) != win32file.DRIVE_FIXED:
+        raise OSError("The Recycle Bin requires a local drive")
+    pythoncom.CoInitialize()
+    try:
+        operation = pythoncom.CoCreateInstance(shell.CLSID_FileOperation, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                               shell.IID_IFileOperation)
+        recycle_on_delete = 0x80000  # FOFX_RECYCLEONDELETE
+        operation.SetOperationFlags(recycle_on_delete | shellcon.FOF_ALLOWUNDO | shellcon.FOF_WANTNUKEWARNING |
+                                    shellcon.FOF_SILENT | shellcon.FOF_NOERRORUI)
+        item = shell.SHCreateItemFromParsingName(str(path), None, shell.IID_IShellItem)
+        operation.DeleteItem(item, None)
+        operation.PerformOperations()
+        if operation.GetAnyOperationsAborted():
+            raise OSError("Windows cancelled the move")
+    except pythoncom.com_error as exc:
+        raise OSError("Windows could not recycle the copy") from exc
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def recycle(path: Path) -> None:
     """Move one file to the Recycle Bin (the Windows shell does it, exactly like pressing Delete in Explorer)."""
     from win32com.shell import shell, shellcon

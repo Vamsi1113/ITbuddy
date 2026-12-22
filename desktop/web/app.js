@@ -231,6 +231,7 @@
       `<div class="hint">or just type "ok" or "no"</div></div>` });
     row.querySelector('.bubble').classList.add('card');
     row.dataset.task = e.task_id;
+    if (a.cleanup) row.dataset.cleanup = a.cleanup;
   }
 
   async function decide(btn) {
@@ -313,7 +314,8 @@
         addRow({ who: 'in', html: `<span class="pill ${pill[0]}">${esc(pill[1])}</span>${md(e.say || '')}` });
         if (e.choices && e.choices.length) addChoices(e.choices);
       } else if (e.type === 'notice') {               // news from outside a request: IT updated a ticket
-        addRow({ who: 'in', html: `<span class="pill warn">${e.reminder ? 'Device tip' : 'Ticket update'}</span>${md(e.text || '')}` });
+        const category = e.meeting ? 'Meeting reminder' : e.reminder ? 'Device tip' : 'Ticket update';
+        addRow({ who: 'in', html: `<span class="pill warn">${category}</span>${md(e.text || '')}` });
         if (e.choices && e.choices.length) addChoices(e.choices);
       } else if (e.type === 'error') {
         typingOff(); liveBadge(false); setBusy(false);
@@ -338,10 +340,18 @@
     text = (text || input.value).trim();
     if (!text || state.busy) return;
     const card = openCard();
-    if (card && (YES.test(text) || NO.test(text))) {       // "ok" / "go ahead" / "no" answers the open approval card
+    const tempYes = card?.dataset.cleanup === 'clean_personal_temp' &&
+      /^(?:(?:please|u|you|can you|can u) )?(?:remove|remive|delete|clear|clean) (?:them|those files|these files|the temp files)[.! ]*$/i.test(text);
+    const keep = card?.dataset.cleanup && /^(?:leave them|keep both|keep all)[.! ]*$/i.test(text);
+    if (card && (YES.test(text) || tempYes || NO.test(text) || keep)) {
       input.value = ''; autosize();
       addRow({ who: 'out', html: md(text) });
-      return decide(card.querySelector(`[data-act="${YES.test(text) ? 1 : 0}"]`));
+      return decide(card.querySelector(`[data-act="${YES.test(text) || tempYes ? 1 : 0}"]`));
+    }
+    // A later "yes" belongs to the new conversation, never an abandoned cleanup card.
+    if (card?.dataset.cleanup) {
+      card.querySelector('.actions').outerHTML = '<div class="decided">Skipped · files left alone</div>';
+      card.querySelector('.hint')?.remove();
     }
     input.value = ''; autosize();
     $('#suggest').innerHTML = '';

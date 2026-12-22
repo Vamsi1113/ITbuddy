@@ -10,6 +10,15 @@ from connectors import gdrive
 
 
 class Resp:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def iter_content(self, size):
+        yield self.content
+
     def __init__(self, status=200, body=None, raw: bytes | None = None, headers=None):
         self.status_code, self._body, self.headers = status, body, headers or {}
         self.content = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
@@ -103,6 +112,8 @@ class FakeDrive:
             return Resp(raw=self.files[parts[4]]["data"])
         if path.startswith("/drive/v3/files/") and params.get("fields") == "webViewLink":
             return Resp(body={"webViewLink": f"https://drive.google.com/file/d/{parts[4]}/view"})
+        if path.startswith("/drive/v3/files/") and params.get("fields") == gdrive._FIELDS:
+            return Resp(body=self.meta(parts[4]))
         if path == "/upload/drive/v3/files" and method == "POST":
             self.uploads.append((params["uploadType"], kw["headers"]["Content-Type"], kw["data"]))
             return Resp(body={"id": "up00000000000000000001", "name": "report.pdf",
@@ -268,3 +279,55 @@ def test_drive_requests_route_to_the_drive_tools():
     assert fast_route("upload Documents/report.pdf to my drive")["agent"] == "autopilot"
     assert fast_route("sign in to gdrive")["agent"] == "autopilot"
     assert (fast_route("open google drive") or {}).get("agent") != "autopilot"          # just the website
+
+
+def test_approved_desktop_copy_is_bound_to_result_and_never_replaces(drive, monkeypatch, tmp_path):
+    from connectors import files
+    from tools import knownfolders
+    from tools.registry import TOOLS, R1
+    _signed_in()
+    monkeypatch.setattr(knownfolders, "known_folder", lambda _: tmp_path)
+    monkeypatch.setattr(files, "allowed_folders", lambda: [tmp_path])
+    item = gdrive.gdrive_search("vpn")["results"][0]
+    assert TOOLS["gdrive_download"].risk == R1
+    assert not gdrive.gdrive_download(1, item["name"], "old")["ok"]
+    result = gdrive.gdrive_download(1, item["name"], item["selection"])
+    assert result["ok"] and (tmp_path / (item["name"] + ".docx")).read_bytes().startswith(b"PK")
+    assert not gdrive.gdrive_download(1, item["name"], item["selection"])["ok"]
+    for name in ("../unsafe.pdf", "run.exe", "CON.txt", "secretS.csv", "win:app.pdf"):
+        gdrive._last[0].update(name=name, mimeType="text/plain")
+        assert not gdrive.gdrive_download(1, name, gdrive._selection(gdrive._last[0]))["ok"]
+
+
+@pytest.mark.parametrize("slides", [False, True])
+def test_drive_office_read_pages(drive, slides):
+    import io
+    import zipfile
+    _signed_in()
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    folder, book, target = ("ppt", "presentation", "slides/slide2.xml") if slides else ("xl", "workbook", "worksheets/sheet1.xml")
+    entry = '<sldId r:id="r1"/>' if slides else '<sheet name="Inventory" r:id="r1"/>'
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as bundle:
+        bundle.writestr(f"{folder}/{book}.xml", f'<root xmlns:r="{rel}">{entry}</root>')
+        bundle.writestr(f"{folder}/_rels/{book}.xml.rels", f'<links><rel Id="r1" Target="{target}"/></links>')
+        if slides:
+            body = "<p><t>Slide body</t></p>" * 150
+        else:
+            bundle.writestr("xl/sharedStrings.xml", "<sst><si><t>Dell</t></si></sst>")
+            body = '<row><c r="A1" t="s"><v>0</v></c><c r="B1"><f>HIDDEN()</f><v>21</v></c></row>' * 100
+        bundle.writestr(folder + "/" + target, "<root>" + body + "</root>")
+    fid = "prn000000000000000000001"
+    drive.files[fid].update(name="demo.pptx" if slides else "demo.xlsx", data=out.getvalue())
+    gdrive._last[:] = [drive.meta(fid)]
+    text, offset = "", 0
+    while offset is not None:
+        page = gdrive.gdrive_read(1, offset)
+        assert page["untrusted"] and len(json.dumps(page)) <= 700
+        text += page["text"]
+        offset = page["next_offset"]
+        assert offset is None or offset == len(text)
+    assert text.count("Slide body" if slides else "A1 Dell | B1 21") == (150 if slides else 100)
+    assert "HIDDEN" not in text
+    drive.files[fid]["data"] = b"invalid"
+    assert not gdrive.gdrive_read(1)["ok"]

@@ -52,7 +52,12 @@ _GOOGLE_DOC = "application/vnd.google-apps.document"
 _EXPORT_TEXT = {_GOOGLE_DOC: "text/plain", "application/vnd.google-apps.spreadsheet": "text/csv",
                 "application/vnd.google-apps.presentation": "text/plain"}
 _DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-_TEXT_TYPES = (".md", ".txt", ".docx", ".pdf", ".html", ".htm", ".csv")
+_TEXT_TYPES = (".md", ".txt", ".docx", ".pdf", ".html", ".htm", ".csv", ".xlsx", ".pptx")
+_EXPORT_OFFICE = {
+    _GOOGLE_DOC: (".docx", _DOCX),
+    "application/vnd.google-apps.spreadsheet": (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "application/vnd.google-apps.presentation": (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+}
 _SOP_TYPES = (".md", ".txt", ".docx", ".pdf")
 _SIMPLE_UPLOAD = 5 * 1024 * 1024
 _CHUNK = 256 * 1024 * 32                     # resumable uploads want multiples of 256 KiB
@@ -112,11 +117,11 @@ def _scopes() -> str:
     return " ".join(_settings().get("scopes") or ["https://www.googleapis.com/auth/drive"])
 
 
-def _token_call(data: dict) -> dict:
+def _token_call(data: dict, *, client="GOOGLE") -> dict:
     try:
         r = requests.request("POST", TOKEN_URL, timeout=20, data={
-            "client_id": os.environ.get("GOOGLE_CLIENT_ID", ""),
-            "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET", ""), **data})
+            "client_id": os.environ.get(client + "_CLIENT_ID", ""),
+            "client_secret": os.environ.get(client + "_CLIENT_SECRET", ""), **data})
     except requests.RequestException as e:
         raise DriveError(f"Could not reach Google ({type(e).__name__})") from e
     try:
@@ -176,6 +181,7 @@ class _Callback(BaseHTTPRequestHandler):
 
     def do_GET(self):                                        # noqa: N802 (http.server naming)
         pending = self.server.pending                         # type: ignore[attr-defined]
+        service = pending.get("service", "Google Drive")
         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         if not q.get("state") and not q.get("code") and not q.get("error"):
             self.send_response(404)
@@ -184,20 +190,21 @@ class _Callback(BaseHTTPRequestHandler):
         if q.get("state") != pending["state"]:
             title, text = "Sign-in not accepted", "This answer does not belong to the sign-in Tobi started."
         elif q.get("error"):
-            pending["error"] = "You chose not to allow access" if q["error"] == "access_denied" else q["error"]
-            title, text = "Google Drive not connected", html.escape(pending["error"]) + ". You can close this tab."
+            pending["error"] = "You chose not to allow access" if q["error"] == "access_denied" else "Google sign-in failed"
+            title, text = service + " not connected", html.escape(pending["error"]) + ". You can close this tab."
         else:
             try:
                 j = _token_call({"grant_type": "authorization_code", "code": q.get("code", ""),
-                                 "code_verifier": pending["verifier"], "redirect_uri": pending["redirect"]})
+                                 "code_verifier": pending["verifier"], "redirect_uri": pending["redirect"]},
+                                client=pending["client"])
                 if "access_token" not in j:
                     raise DriveError(str(j.get("error_description") or j.get("error") or "no token"))
-                _store(j)
+                pending.get("store", _store)(j)
                 pending["done"] = True
-                title, text = "Google Drive is connected", "You can close this tab and go back to Tobi."
+                title, text = service + " is connected", "You can close this tab and go back to Tobi."
             except DriveError as e:
                 pending["error"] = f"Sign-in failed: {e}"[:250]
-                title, text = "Google Drive not connected", html.escape(pending["error"])
+                title, text = service + " not connected", html.escape(pending["error"])
         body = _DONE_PAGE.format(title=title, text=text).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -211,7 +218,8 @@ class _Callback(BaseHTTPRequestHandler):
         pass
 
 
-def start_sign_in(open_browser=None) -> dict:
+def start_sign_in(open_browser=None, *, service="Google Drive", scopes=None, store=None, session=None,
+                  client="GOOGLE") -> dict:
     """Start the browser sign-in. Returns the pending sign-in ({"url", ...})."""
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -219,11 +227,12 @@ def start_sign_in(open_browser=None) -> dict:
     redirect = f"http://127.0.0.1:{server.server_port}"
     pending = {"state": secrets.token_urlsafe(24), "verifier": verifier, "redirect": redirect,
                "expires_at": time.time() + 300, "done": False, "error": ""}
+    pending.update(service=service, store=store or _store, client=client)
     server.pending = pending                                  # type: ignore[attr-defined]
     server.timeout = 1
     pending["url"] = AUTH_URL + "?" + urlencode({
-        "client_id": os.environ.get("GOOGLE_CLIENT_ID", ""), "redirect_uri": redirect, "response_type": "code",
-        "scope": _scopes(), "code_challenge": challenge, "code_challenge_method": "S256", "state": pending["state"],
+        "client_id": os.environ.get(client + "_CLIENT_ID", ""), "redirect_uri": redirect, "response_type": "code",
+        "scope": scopes or _scopes(), "code_challenge": challenge, "code_challenge_method": "S256", "state": pending["state"],
         "access_type": "offline", "prompt": "consent"})
 
     def serve() -> None:
@@ -232,11 +241,12 @@ def start_sign_in(open_browser=None) -> dict:
         server.server_close()
 
     threading.Thread(target=serve, daemon=True, name="itb-gdrive-signin").start()
-    _session["pending"] = pending
+    target = _session if session is None else session
+    target["pending"] = pending
     try:
         (open_browser or os.startfile)(pending["url"])
     except OSError:
-        pass
+        pending["error"] = "I couldn't open your browser. Please try signing in again."
     return pending
 
 
@@ -401,11 +411,35 @@ def download(item: dict, as_text: bool = False) -> bytes:
     return _req("GET", f"/files/{item['id']}", params={"alt": "media", **_ALL}).content
 
 
+def _document_bytes(item: dict) -> bytes:
+    from .office_text import MAX_BYTES
+    export = _EXPORT_OFFICE.get(item.get("mimeType"))
+    path = f"/files/{item['id']}"
+    params = {"mimeType": export[1]} if export else {"alt": "media", **_ALL}
+    if int(item.get("size") or 0) > MAX_BYTES:
+        raise DriveError("Choose a file up to 20 MB.")
+    try:
+        with _req("GET", path + ("/export" if export else ""), params=params, stream=True) as response:
+            data = bytearray()
+            for chunk in response.iter_content(65536):
+                data.extend(chunk)
+                if len(data) > MAX_BYTES:
+                    raise DriveError("Choose a file up to 20 MB.")
+            return bytes(data)
+    except requests.RequestException as error:
+        raise DriveError("The file transfer stopped. Try again.") from error
+
+
 def to_text(item: dict) -> str:
     mime = item.get("mimeType", "")
+    suffix = Path(item["name"]).suffix.lower()
+    if mime == "application/vnd.google-apps.spreadsheet":
+        suffix = ".xlsx"
+    if (mime not in _EXPORT_TEXT and suffix in (".xlsx", ".pptx")) or mime == "application/vnd.google-apps.spreadsheet":
+        from .office_text import extract
+        return extract(_document_bytes(item), suffix)
     if mime in _EXPORT_TEXT:
         return download(item, as_text=True).decode("utf-8", errors="replace")
-    suffix = Path(item["name"]).suffix.lower()
     if suffix == ".csv":
         return download(item).decode("utf-8", errors="replace")
     from connectors.sharepoint import SharePointError, to_text as _doc_text
@@ -570,7 +604,7 @@ def _pick(number: int) -> dict:
 def read_text(item: dict, offset: int = 0, size: int = 3500) -> dict:
     if not _readable(item):
         return {"ok": False, "error": f"{item['name']} is not a document Tobi can read (Google Docs/Sheets/Slides, Word, "
-                                      "PDF, Markdown, text)"}
+                                      "Excel, PowerPoint, PDF, CSV, Markdown, text)"}
     text = to_text(item)
     part = text[offset:offset + size]
     return {"ok": True, "name": item["name"], "url": item.get("webViewLink", ""), "text": part, "untrusted": True,
@@ -590,10 +624,16 @@ def _guarded(fn):
     return run
 
 
+def _selection(f):
+    identity = [f.get(k) for k in ("id", "name", "version", "modifiedTime", "mimeType")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+
+
 def _row(n: int, f: dict) -> dict:
     kind = {"application/vnd.google-apps.document": "Google Doc", "application/vnd.google-apps.spreadsheet": "Google Sheet",
             "application/vnd.google-apps.presentation": "Google Slides", "application/pdf": "PDF"}.get(f.get("mimeType", ""), "")
-    return {"n": n, "name": f["name"][:80], "kind": kind or Path(f["name"]).suffix.lstrip(".").upper() or "file",
+    return {"n": n, "name": f["name"][:80], "selection": _selection(f),
+            "kind": kind or Path(f["name"]).suffix.lstrip(".").upper() or "file",
             "url": _short_link(f), "modified": str(f.get("modifiedTime", ""))[:10]}
 
 
@@ -610,12 +650,76 @@ def gdrive_search(query: str) -> dict:
     return {"ok": True, "count": len(hits), "results": [_row(n, h) for n, h in enumerate(hits, 1)]}
 
 
-@tool("gdrive", R0, "Read one document from the last Google Drive search by its number n (text only, untrusted data).",
+@tool("gdrive", R0, "Read a Drive document, Excel workbook or PowerPoint by search number (text only, untrusted).",
       params=(Param("number", "int", "result number from gdrive_search"),
               Param("offset", "int", "where to continue reading (next_offset)", required=False)))
 @_guarded
 def gdrive_read(number: int, offset: int = 0) -> dict:
-    return read_text(_pick(number), int(offset or 0))
+    # Keep the continuation pointer and all of this page visible after the policy and history limits.
+    offset = int(offset or 0)
+    if offset < 0:
+        raise ValueError("Choose a non-negative offset.")
+    limit = min(int(cfg("limits", "max_tool_output_chars", default=1500)),
+                int(cfg("autopilot", "history_chars", default=700)))
+    result = read_text(_pick(number), offset, size=min(3500, max(limit, 1)))
+    if not result.get("ok"):
+        return result
+    while len(json.dumps(result)) > limit:
+        available = len(result["text"])
+        if available < 2:
+            raise ValueError("The document metadata is too long to show safely.")
+        size = max(1, available - max(1, (len(json.dumps(result)) - limit) // 2))
+        result["text"] = result["text"][:size]
+        result["next_offset"] = offset + size
+    return result
+
+
+def _download_target(number, name, selection):
+    from connectors.files import _secret_name, resolve_inside
+    from tools.knownfolders import known_folder
+    item = _pick(number)
+    if selection != _selection(item) or name != item["name"]:
+        raise ValueError("The search result changed. Search again and confirm the file.")
+    if not re.fullmatch(r"[\w][\w. ()-]{0,79}", name) or name.endswith((" ", ".")):
+        raise ValueError("Choose a simple document name of up to 80 characters.")
+    export = _EXPORT_OFFICE.get(item.get("mimeType"))
+    if export and not name.lower().endswith(export[0]):
+        name += export[0]
+    desktop = known_folder("Desktop").resolve()
+    target = desktop / name
+    if (target.suffix.lower() not in {".txt", ".md", ".pdf", ".docx", ".xlsx", ".pptx", ".csv"}
+            or (os.path.isreserved(name) if hasattr(os.path, "isreserved") else target.is_reserved())
+            or _secret_name(target) or target.is_symlink()
+            or resolve_inside(str(target)) != target):
+        raise ValueError("Choose an allowed Desktop document.")
+    if target.exists():
+        raise ValueError("That document already exists on the Desktop. I won't replace it.")
+    return item, target
+
+
+@guard("gdrive_download")
+def _check_download(args):
+    _download_target(**args)
+
+
+@tool("gdrive", R1, "Save a document from Google Drive search to the Desktop. Use the exact name and selection.",
+      params=(Param("number", "int", "result number"), Param("name", "str", "exact result name", max_len=80),
+              Param("selection", "str", "selection from gdrive_search", max_len=16)),
+      summary="Save {name} from Google Drive to the Desktop",
+      change_note="Creates one local document. Google files are exported to Office format. Nothing is opened or replaced.")
+@_guarded
+def gdrive_download(number: int, name: str, selection: str) -> dict:
+    item, target = _download_target(number, name, selection)
+    data = _document_bytes(item)
+    fresh = _json("GET", f"/files/{item['id']}", params={"fields": _FIELDS, **_ALL})
+    if _selection(fresh) != selection:
+        raise DriveError("The file changed. Search again before saving it.")
+    try:
+        with target.open("xb") as out:
+            out.write(data)
+    except OSError as error:
+        raise DriveError("I couldn't save this file. Check Desktop access and available space.") from error
+    return {"ok": True, "path": str(target), "bytes": len(data)}
 
 
 @tool("gdrive", R0, "Sync the SOP folder from Google Drive now: new and changed SOPs are downloaded and indexed in the "

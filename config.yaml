@@ -370,6 +370,8 @@ connectors:
     sync_minutes: 10         # how often the SOP folder is checked for new or changed files
     max_upload_mb: 100
     scopes: [Sites.Read.All, Files.ReadWrite.All]
+  gcal:
+    enabled: true            # separate read-only consent, primary calendar only
   gdrive:
     # Google Drive, the stand-in for SharePoint (for example on an AVD without SharePoint access).
     # Needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env (OAuth client "Desktop app"), then "sign in to Google Drive".

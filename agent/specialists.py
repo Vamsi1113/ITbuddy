@@ -1566,10 +1566,10 @@ class ComputerUse:
             tab = choice.get("tab", "")
             label = f"Close the {tab} tab in {browser}" if tab else f"Close the tab that is showing in {browser}"
             if windows._browser_window(name if name != "browser" else "", tab) is None:
-                return {"diagnosis": "I can't see a browser window open, so there is no tab to close.", "fix": None, "reason": ""}
+                return {"diagnosis": windows.TAB_HELP, "fix": None, "reason": ""}
             return {"diagnosis": f"I can close that tab for you ({label[6:]}).", "fix": "computer_use_task", "reason": "",
                     "risk": policy.R1, "summary": label, "verify": "steps_ok", "expected_file": None,
-                    "what_changes": "That one tab closes (like pressing Ctrl+W). Your other tabs stay open.",
+                    "what_changes": "I’ll close just that tab if I can identify it. Save any unfinished work there first.",
                     "steps": [{"tool": "close_window", "args": {"name": name, "what": "tab", **({"tab": tab} if tab else {})},
                                "label": label}]}
         wins = windows.find(name)

@@ -149,18 +149,28 @@ def requester_email() -> str:
 # Live updates: tell the user when IT moves their ticket or writes to them
 # ---------------------------------------------------------------------------------------------------------------------
 def comment_key(c: dict) -> str:
-    return f"{c.get('at')}|{str(c.get('text') or '')[:40]}"
+    import hashlib
+    # Use a fingerprint instead of storing excerpts of customer comments in chat state.
+    data = str(c.get("text") or "").encode("utf-8")
+    return f"{c.get('at')}|{hashlib.sha256(data).hexdigest()[:20]}"
 
 
 def describe_change(ref: str, system: str, old_status: str, live: dict, new_comments: list) -> str:
     parts = [f"🔔 Update on your ticket **{ref}** ({system})"]
+    from agent.ticket_followup import explain, literal
+    if live.get("title"):
+        parts.append(re.sub(r"[^\w .,'’()&+-]", " ", safe_text(live["title"], 110)))
     if live.get("status") and live["status"] != old_status:
         parts.append(f"Status is now **{live['status']}**" + (f" (was {old_status})" if old_status else "") + ".")
     for c in new_comments[-2:]:
         who = c.get("by") or "IT"
-        parts.append(f"{who} wrote: \"{str(c.get('text') or '').strip()[:300]}\"")
-    if live.get("resolved"):
-        parts.append("If it works for you now, nothing else is needed. If not, tell me and I'll add that to the ticket.")
+        parts.append(literal(f"{who} wrote: {str(c.get('text') or '').strip()[:300]}"))
+    if live.get("resolution"):
+        parts.append("IT’s note\n" + literal(live["resolution"]))
+    if system == "ServiceNow":
+        parts.append(explain(live))
+    elif live.get("resolved"):
+        parts.append("Could you try the original task again and let me know if it works?")
     elif new_comments:
         parts.append("Want to answer? Just tell me and I'll add it to the ticket.")
     return "\n".join(parts)
@@ -169,10 +179,23 @@ def describe_change(ref: str, system: str, old_status: str, live: dict, new_comm
 class Watcher:
     """Checks the open tickets every `tickets.watch_seconds` and calls notify(text) for each change."""
 
-    def __init__(self, notify: Callable[[str], None]) -> None:
+    def __init__(self, notify: Callable[[str], None], *, on_ticket=None) -> None:
         self.notify = notify
+        self.on_ticket = on_ticket
+        self._viewed = {}
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def track(self, ref, status, last_comment=None):
+        """Also follow up to ten open ServiceNow records viewed in this desktop session."""
+        if not re.fullmatch(r"(?:INC|RITM|REQ)\d{5,10}", ref) or not status:
+            return
+        with self._lock:
+            self._viewed.setdefault(ref, dict(external_ref=ref, external_system="servicenow", external_status=status,
+                                              last_comment=last_comment))
+            if len(self._viewed) > 10:
+                del self._viewed[next(iter(self._viewed))]
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -200,7 +223,14 @@ class Watcher:
         if str(cfg("tickets", "backend", default="auto")).strip().lower() == "local":
             return []
         tickets.sync_pending()
-        for row in tickets.open_external():
+        rows = tickets.open_external()
+        with self._lock:
+            for row in rows:
+                self._viewed.pop(row["external_ref"], None)
+            rows.extend(list(self._viewed.values()))
+        for row in rows:
+            if self._stop.is_set():
+                break
             p = PROVIDERS.get(row["external_system"])
             if p is None or not ready(p.id):
                 continue
@@ -214,18 +244,37 @@ class Watcher:
             new = []
             if theirs:
                 keys = [comment_key(c) for c in theirs]
+                legacy = [f"{c.get('at')}|{str(c.get('text') or '')[:40]}" for c in theirs]
                 if seen is None:
                     new = []
                 elif seen in keys:
                     new = theirs[keys.index(seen) + 1:]
+                elif seen in legacy:
+                    new = theirs[legacy.index(seen) + 1:]
                 else:
                     new = theirs
                 last_key = keys[-1]
             else:
                 last_key = seen or ""
             changed = live.get("status") and live["status"] != (row.get("external_status") or "")
-            if (changed and row.get("external_status")) or new:
-                out.append(describe_change(row["external_ref"], p.name, row.get("external_status") or "", live, new))
-            tickets.update_external(row["id"], status=live.get("status") or row.get("external_status") or "",
-                                    last_comment=last_key, resolved=bool(live.get("resolved")))
+            ref = row["external_ref"]
+            if not live.get("title"):
+                live["title"] = row.get("title", "")
+            old = row.get("external_status") or ""
+            closed = bool(live.get("resolved"))
+            if "id" in row:
+                tickets.update_external(row["id"], status=live.get("status") or old,
+                                        last_comment=last_key, resolved=closed)
+            else:
+                with self._lock:
+                    if closed:
+                        self._viewed.pop(ref, None)
+                    else:
+                        row.update(external_status=live.get("status") or old, last_comment=last_key)
+            if (changed and old) or new:
+                message = describe_change(ref, p.name, old, live, new)
+                if self.on_ticket and p.id == "servicenow":
+                    self.on_ticket(message, {**live, "ref": ref})
+                else:
+                    out.append(message)
         return out

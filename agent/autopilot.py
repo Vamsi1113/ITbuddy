@@ -26,7 +26,8 @@ from safety.policy import PolicyError, ToolRunner
 from tools.registry import R0, TOOLS, catalogue_text, validate_args
 
 # Tools that add noise for a general agent (maintenance of the knowledge index, UI automation with fixed windows).
-_EXCLUDED = {"report_kb_gap", "submit_kb_feedback", "draft_kb_article", "kb_index_stats", "get_kb_document",
+_EXCLUDED = {"preview_personal_temp", "clean_personal_temp", "review_folder_files", "recycle_reviewed_copy",
+             "report_kb_gap", "submit_kb_feedback", "draft_kb_article", "kb_index_stats", "get_kb_document",
              "match_runbook", "search_knowledge_base_rag", "find_similar_tickets", "run_browser_task"}
 
 # Tools that operate an app window. After the user approves one for a window, the rest of the SAME task may use
@@ -55,7 +56,7 @@ def eligible_specs() -> list:
     read_only = policy.is_read_only()
     out = []
     for spec in TOOLS.values():
-        if spec.name in _EXCLUDED or spec.risk >= 3 or not domain_ready(spec.domain):
+        if spec.domain == "gcal" or spec.name in _EXCLUDED or spec.risk >= 3 or not domain_ready(spec.domain):
             continue
         if read_only and spec.risk != R0:
             continue
@@ -99,7 +100,10 @@ def think_node(state: dict) -> dict:
     steps = state.get("auto_steps", 0)
     max_steps = int(cfg("autopilot", "max_steps", default=8))
     history = list(state.get("auto_history") or [])
+    from agent.desktop_requests import navigation_only
     specs = eligible_specs()
+    if navigation_only(state.get("original_request") or state["request"]):
+        specs = [s for s in specs if s.name not in ("raise_ticket", "servicenow_create_incident", "jira_create_request")]
     by_name = {s.name: s for s in specs}
     system = (prompts.AUTOPILOT.replace("{catalogue}", catalogue_text(specs))
               + _unavailable_text())
@@ -128,6 +132,15 @@ def think_node(state: dict) -> dict:
         args = d.get("args") if isinstance(d.get("args"), dict) else {}
         try:
             clean = validate_args(spec, args)
+            if spec.name in ("raise_ticket", "servicenow_create_incident"):
+                from agent.ticket_help import service_draft
+                from connectors import itsm
+                direct = spec.name == "servicenow_create_incident"
+                if direct or getattr(itsm.active(), "id", "") == "servicenow":
+                    title, body = ("short_description", "description") if direct else ("title", "summary")
+                    clean[title], clean[body] = service_draft(clean[title], clean.get(body, ""), clean.get("category"))
+                    if not direct:
+                        clean["backend"] = "servicenow"
             policy.check_step(spec.domain, spec.name, clean)
         except (ValueError, PolicyError) as e:
             raise ValueError(f"{e}. Fix the arguments, choose another tool, or give the final answer")

@@ -1,13 +1,36 @@
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import os  # noqa: E402
+
+# Mask the real ticket providers before importing appconfig, including at collection time.
+# Empty values prevent .env defaults. Connector tests opt in with fake credentials.
+for name in ("SERVICENOW_INSTANCE", "SERVICENOW_USER", "SERVICENOW_PASSWORD",
+             "SERVICENOW_CLIENT_ID", "SERVICENOW_CLIENT_SECRET", "JIRA_SITE", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+    os.environ[name] = ""
 
 os.environ["IT_BUDDY_NO_DENSE"] = "1"      # tests never call the hosted embedding model
 os.environ["IT_BUDDY_NO_UNDERSTAND"] = "1"  # nor the model that works out unclear messages (tests turn it on)
+
+
+@pytest.fixture
+def local_demo_snapshot():
+    """Only the optional 60-person export checks require the owner's local CSV bundle."""
+    from agent.operations import demo
+    if not any(path.exists() for path in demo.FILES.values()):
+        pytest.skip("Optional local demo export is absent")
+    assert demo.available(), "Incomplete local demo export"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_calendar(tmp_path, monkeypatch):
+    from connectors import gcal
+    monkeypatch.setattr(gcal, "DIR", tmp_path / "calendar")
+    monkeypatch.setattr(gcal, "_session", {})
+    monkeypatch.setattr(gcal, "_cache", {})
 
 
 @pytest.fixture(autouse=True)

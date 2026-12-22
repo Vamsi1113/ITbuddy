@@ -6,6 +6,32 @@ import re
 from tools import knowledge
 
 
+def service_draft(title, summary, category):
+    """Format only reported details. Identity stays in ServiceNow's verified Caller field."""
+    title = re.sub(r"(?i)^\[tobi demo\]\s*", "", title.strip())
+    details = re.sub(r"(?im)^(?:requester|requested by|caller)\s*[:=].*(?:\n|$)", "", summary).strip()
+    details = re.sub(r"(?i)^\[tobi demo\]\s*", "", details)
+    text = f"{title} {details}".casefold()
+    if "keyboard" in text and re.search(r"damag|broken|replace|missing key", text):
+        if "laptop" in text and re.search(r"damag|broken", text):
+            title = "Laptop keyboard damage — repair or replacement"
+        action = "Please inspect the keyboard, confirm repair or replacement, and advise on pickup and turnaround."
+    elif category == "access_request" or re.search(r"\b(?:access to|teams access|copilot access)\b", text):
+        action = "Please verify the required approval, check current permissions and confirm when access is ready to test."
+    elif category == "software_request":
+        action = "Please check catalogue approval, licence availability and the deployment schedule."
+    elif category == "hardware_request":
+        action = "Please check availability and confirm the next steps for repair or fulfilment."
+    elif "vpn" in text:
+        action = "Please check the VPN connection and confirm the next diagnostic step."
+    else:
+        action = "Please investigate and confirm the next step or a workaround."
+    label = "Request details" if (category or "").endswith("_request") else "Reported issue"
+    body = f"{label}\n{details or title}\n\nRequested action\n{action}"
+    # Preserve all available user evidence in preference to boilerplate on long handoffs.
+    return title[:120], body if len(body) <= 800 else (details or title)[:800]
+
+
 def _article(title, body):
     """Prefer a specific troubleshooting heading over incidental mentions in the article body."""
     title_words = set(knowledge._words(title))
@@ -41,6 +67,10 @@ def advice(ticket):
     if re.search(r"\b(phishing|ransomware|malware|suspicious link|stolen laptop)\b", text):
         return ("Contact your security team through a known company channel. Leave links and attachments "
                 "unopened. Share the ticket number and when you first noticed the issue.")
+    if "keyboard" in text and re.search(r"damag|broken|replace|missing key|stuck key", text):
+        return ("If it’s safe to use the laptop, try an approved external keyboard for now. "
+                "Add the laptop asset tag, affected keys and pickup location to this ticket. "
+                "Ask the hardware team to confirm a repair or replacement and a collection time.")
     if "vpn" in text and re.search(r"0x80070035|file share|shared (?:project )?folder|network drive", text):
         hint = ("0x80070035 means Windows couldn’t find the network path. " if "0x80070035" in text else "")
         return (hint + "With the VPN connected, open the approved folder path in File Explorer instead of using "

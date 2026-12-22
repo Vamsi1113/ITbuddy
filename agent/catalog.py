@@ -61,7 +61,7 @@ SUBAGENTS: tuple[SubAgent, ...] = (
              ("sharepoint",), "sharepoint", ("Find the VPN SOP on SharePoint.", "Upload Documents/report.pdf to SharePoint.")),
     SubAgent("gdrive", "Google Drive agent", "🗂️", "Special agents",
              "The stand-in for SharePoint: keeps the SOPs from a Google Drive folder in the knowledge base, finds and "
-             "reads Drive documents, uploads files and shares them view-only.",
+             "reads Drive documents, Excel and PowerPoint, saves Desktop copies, uploads files and shares them view-only.",
              ("gdrive",), "gdrive", ("Find the VPN SOP on Google Drive.", "Upload Documents/report.pdf to Google Drive.")),
     SubAgent("computer_use", "Computer use", "🖱️", "Special agents",
              "Opens websites and apps, installs approved software, writes notes in Notepad, runs the test-portal download.",

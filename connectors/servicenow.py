@@ -30,7 +30,8 @@ _CATEGORY = {"software_request": "software", "hardware_request": "hardware", "ac
 _TABLES = {"INC": ("incident", "caller_id"), "REQ": ("sc_request", "requested_for"),
            "RITM": ("sc_req_item", "requested_for")}
 _RESOLVED = {"resolved", "closed", "closed complete", "closed incomplete", "closed skipped", "canceled",
-             "cancelled", "closed cancelled", "closed rejected", "rejected", "complete", "completed"}
+             "cancelled", "closed cancelled", "closed rejected", "rejected", "complete", "completed",
+             "closed canceled", "declined", "denied", "fulfilled", "done"}
 
 
 def _kind(ref):
@@ -127,17 +128,35 @@ class ServiceNow:
         caller = _caller_id(requester)
         body["caller_id"] = caller
         if work_notes:
-            body["work_notes"] = itsm.safe_text(f"Raised by the Tobi IT assistant. What it found:\n{work_notes}", 6000)
+            body["work_notes"] = itsm.safe_text(f"Diagnostic checks\n{work_notes}", 6000)
         rec = _api("POST", "/api/now/table/incident", params={"sysparm_display_value": "true"}, json=body).get("result") or {}
         number = _value(rec.get("number"))
-        if not number:
+        if not self.owns(number) or not number.startswith("INC"):
             raise itsm.DeliveryUnknown("ServiceNow did not return an incident number")
-        return {"ref": number, "url": self.url(_value(rec.get("sys_id"))), "status": _value(rec.get("state")) or "New",
-                "priority": _value(rec.get("priority"))}
+        sid = _value(rec.get("sys_id"))
+        result = {"ref": number, "url": self.url(sid), "status": _value(rec.get("state")) or "New",
+                  "priority": _value(rec.get("priority")), "description_verified": False}
+        # The POST succeeded. A field ACL or a read failure must never trigger another incident.
+        try:
+            saved = self._record(number)
+            if _raw(saved["sys_id"]) != sid:
+                return result
+            approved = body["description"]
+            if approved and "description" in saved and not _raw(saved["description"]).strip():
+                # Some instances ignore description at insert. Only complete our own newly created,
+                # verified, blank record with exactly the approved text. Never replace existing content.
+                _api("PATCH", f"/api/now/table/incident/{sid}", json={"description": approved})
+                saved = self._record(number)
+            result["description_verified"] = (_raw(saved["sys_id"]) == sid and
+                                              _raw(saved.get("description")).split() == approved.split())
+            result["priority"] = _value(saved.get("priority")) or result["priority"]
+        except Exception:
+            pass
+        return result
 
     def _read(self, kind, caller, offset, limit, *, number="", active_only=False):
         table, owner = _TABLES[kind]
-        fields = f"sys_id,{owner},number,short_description,state,active,priority,sys_created_on,sys_updated_on,close_notes"
+        fields = f"sys_id,{owner},number,short_description,state,active,priority,sys_created_on,sys_updated_on,close_notes,approval"
         if kind == "REQ":
             fields += ",request_state"
         if number:
@@ -179,18 +198,25 @@ class ServiceNow:
         """Customer-visible comments, oldest first. Needs read access to sys_journal_field (admin on a developer instance)."""
         try:
             rows = _api("GET", "/api/now/table/sys_journal_field", params={
-                "sysparm_query": f"element_id={sys_id}^element=comments^ORDERBYsys_created_on",
+                "sysparm_query": f"element_id={sys_id}^element=comments^ORDERBYDESCsys_created_on^ORDERBYDESCsys_id",
                 "sysparm_fields": "value,sys_created_on,sys_created_by", "sysparm_limit": 50}).get("result") or []
         except itsm.ItsmError:
             return []
         me = os.environ.get("SERVICENOW_USER", "").lower()
         return [{"by": r.get("sys_created_by") or "IT", "at": r.get("sys_created_on", ""),
                  "text": redact(r.get("value") or "")[0],
-                 "mine": (r.get("sys_created_by") or "").lower() == me} for r in rows]
+                 "mine": (r.get("sys_created_by") or "").lower() == me} for r in reversed(rows)]
 
     def _summary(self, row, kind):
         state = (row.get("request_state") if kind == "REQ" else None) or row.get("state")
+        # A request can retain its approval after the underlying task has closed.
+        if _value(row.get("state")).casefold() in _RESOLVED:
+            state = row["state"]
         status = _value(state)
+        decision = _value(row.get("approval")).casefold()
+        if status.casefold() in {"new", "open", "requested", "pending approval", "awaiting approval", "approved"}:
+            if decision in {"approved", "rejected", "denied", "declined"}:
+                status = decision.capitalize()
         closed = (status.casefold() in _RESOLVED or _raw(state).replace("_", " ").lower() in _RESOLVED
                   or _raw(row.get("active")).lower() in ("false", "0")
                   or (kind == "INC" and _raw(state) in ("6", "7")))

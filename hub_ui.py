@@ -253,8 +253,9 @@ def _reminders():
 def _error_image():
     import hashlib
     from agent import visual_help
-    st.subheader("Explain an error screenshot")
-    st.caption("Crop the image to the error first. Remove passwords, codes, personal information and confidential "
+    st.subheader("Explain an error screenshot or diagram")
+    diagram = st.checkbox("This is a diagram, chart or presentation slide")
+    st.caption("Crop to the relevant area first. Remove passwords, codes, personal information and confidential "
                "content. Tobi does not automatically hide text in images.")
     upload = st.file_uploader("PNG or JPEG · 4 MB maximum", type=["png", "jpg", "jpeg"], key="error_image")
     if not upload:
@@ -265,15 +266,15 @@ def _error_image():
     except Exception:
         st.warning("Choose a valid PNG or JPEG up to 4 MB and 12 megapixels.")
         return
-    token = hashlib.sha256(jpeg).hexdigest()
+    token = hashlib.sha256(jpeg + bytes([diagram])).hexdigest()
     st.image(jpeg, caption="Preview of the image NVIDIA would receive")
     if st.button("Send this image to NVIDIA Nemotron", key="vision_" + token, disabled=policy.is_read_only()):
         st.session_state.pop("vision_result", None)
         try:
-            with st.spinner("Reading the error…"):
-                st.session_state.vision_result = (token, visual_help.explain(jpeg, approved=True))
+            with st.spinner("Reading the image…"):
+                st.session_state.vision_result = (token, visual_help.explain(jpeg, approved=True, diagram=diagram))
         except Exception:
-            st.warning("I couldn’t get a Nemotron response. Check your connection or type the error in Chat.")
+            st.warning("I couldn’t get a Nemotron response. Check your connection or describe the image in Chat.")
     result = st.session_state.get("vision_result")
     if result and result[0] == token:
         st.caption("Suggested explanation · Nothing was changed")

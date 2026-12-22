@@ -106,6 +106,14 @@ def ticket_query(request: str) -> dict | None:
         return {"action": "create", "title": " ".join(description.split())[:120], "summary": description[:800],
                 "category": "incident", "priority": "P3"}
     text = " ".join(request.lower().split()).strip("?.! ")
+    if (re.search(r"\b(?:raise|create|open|log|submit)\b.{0,32}\bticket\b", text)
+            and re.search(r"\bkeyboard\b", text) and re.search(r"\b(?:damaged|broken|replacement)\b", text)
+            and not re.search(r"\b(?:don't|do not|never|cancel|jira)\b", text)):
+        details = re.sub(r"(?i)\b(?:please )?(?:raise|create|open|log|submit) (?:an? )?(?:servicenow )?ticket"
+                         r"(?: for it)?(?: in servicenow)?(?: for| about)?\s*", "", request).strip(" .")
+        details = re.sub(r"(?i)\.\s*requesting a replacement$", ". A replacement is requested.", details)
+        return {"action": "create", "title": "Keyboard repair or replacement",
+                "summary": details[:800], "category": "hardware_request", "priority": "P3"}
     service = re.fullmatch(r"(?:please )?(?:raise|create|open|draft|submit) (?:an? )?(?:servicenow )?"
                            r"(?:access )?(?:ticket|request)(?: in servicenow)? for (?:my )?"
                            r"(?:microsoft (?:365 )?)?(teams|copilot)(?: access| licen[cs]e)?"

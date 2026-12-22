@@ -1,7 +1,23 @@
-# Connecting Tobi to ServiceNow, Jira Service Management, SharePoint and Google Drive
+# Connecting Tobi to service desks, SharePoint, Google Drive and Google Calendar
 
-All four connectors are switched on in `config.yaml`. Each one starts working when you add its credentials to the `.env`
-file. Until then Tobi uses its built-in ticket desk and the SOPs in `kb_sop/`.
+Enable each connector in `config.yaml` and add its credentials to the local `.env` file.
+Google Drive and Calendar each need a separate sign-in.
+
+## Personal storage and file reviews
+
+- Ask **What is my storage left?** or **Clean my temp files**. TOBI previews the size and number of eligible files in your private Windows Temp folder. Approving permanently removes only reviewed files at least 60 minutes old. TOBI skips changed or busy files and checks free space again. On a remote desktop, the result applies to that desktop. The Windows Settings selection can include Downloads, so TOBI never clicks its Remove files button.
+- Ask **List files in Downloads**. TOBI shows names in pages of 12. Choose **Check for duplicates** to compare contents locally. You can also ask **Find duplicates** and use **Choose a folder** on the desktop. The Windows picker authorizes only that folder for this review. Direct paths must be inside the configured Files folders.
+- Each identical pair shows which file stays. Choose **Keep both** or **Recycle this copy**. TOBI asks for approval and rechecks both files before moving one copy to the Recycle Bin. It leaves the bin alone. Similar names alone never qualify.
+- Reviews expire after ten minutes. Each scan covers one folder and skips protected files, links and cloud placeholders. Duplicate checks exclude empty files and programs. TOBI reports partial results if it reaches the scan limits of 10,000 files, 1 GB of comparisons or 18 seconds.
+
+## Google Calendar and Meet
+
+1. Enable the [Calendar API](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com) in a separate Google Cloud project. Create a Desktop app OAuth client and set `GOOGLE_CALENDAR_CLIENT_ID` and `GOOGLE_CALENDAR_CLIENT_SECRET` in the local `.env` file. Leave Drive’s credentials alone. When the OAuth app is in Testing, the owner must add the signing-in account under **Google Auth Platform → Audience → Test users**.
+2. Say **Connect Google Calendar**. Approve opening the browser, then grant read-only access to events on calendars you own. Return to TOBI and say **Check my calendar**. Sign in again if Google expires the grant. The Calendar refresh token is encrypted for the Windows account in `data/gcal/token.bin`.
+3. Try **I have a meet in 5 minutes** or **When is my next meeting?** TOBI checks the primary calendar for timed events over 48 hours. It ignores all-day, cancelled and declined invitations. The displayed subject comes from the event title. Click **Join Google Meet** to open a recognized Meet link in your browser. You control joining.
+4. Select a meeting and choose **Remind me at the start** or ask for 5, 10 or 15 minutes before. Check the time and approve. Keep TOBI desktop running and the PC awake. The reminder is local and survives a restart. At the reminder time, TOBI rechecks the invitation and opens chat with a chime. Changed or unverified invitations won’t show a stale link. No Google events are edited.
+
+Calendar titles and links stay out of chat history sent to the language model. Pending reminders use an encrypted payload in `data/gcal/reminders.db`. To remove Calendar access, revoke the Calendar app in your [Google account connections](https://myaccount.google.com/connections).
 
 After setting one up, run the read-only check:
 
@@ -33,6 +49,9 @@ Add `--ticket` to raise one test ticket, or `--sync` to pull the SharePoint and 
 
 - “Show all my ServiceNow incidents and requests” lists the verified employee’s records. Use **Next tickets** for more, or **Tobi Hub → My tickets → Refresh** for the full paged history.
 - “Read the full description of REQ0010002” or just a ticket number loads the current record. **Help me resolve this** uses the description and local troubleshooting guidance. It does not close a ticket, order equipment or grant access.
+- The desktop checks linked tickets and up to ten open ServiceNow records viewed in chat every two minutes by default. Reopen a portal-only ticket in chat after restarting TOBI to resume updates. IT replies appear only when the account can read public comments.
+- When a request is approved, check whether it has been delivered. **Check installation** reads the apps on the current Windows desktop. On a virtual desktop this cannot verify your physical laptop. For access requests, follow the sign-in steps and tell TOBI whether they worked.
+- Choose **Still not working** to review a comment on an active ticket. For a resolved ticket, you can also draft a new incident referencing the original number. A closed ticket needs a new incident. TOBI checks the record again when you approve and stops if the draft is out of date.
 - The account needs read access to `incident` by `caller_id`, `sc_request` by `requested_for`, and `sc_req_item` by `requested_for`. An explicitly blank item requester may inherit the parent request’s verified requester. Grant read access to `description` for each table. Public replies depend on separate journal permissions.
 - Approval alone is not fulfilment. A missing table is flagged separately when the other tables can still be read. Descriptions are fetched on demand and secrets are masked. Only the reference is retained in chat memory for these detail replies. Local task history may contain the redacted report.
 
@@ -183,6 +202,9 @@ It uses your own Google account: a free Gmail account works, and a Google Worksp
 What you can say:
 
 - "find the VPN SOP on google drive", then "read number 1"
+- "Find the quarterly review PowerPoint on Google Drive and summarize it." TOBI reads slide text and image descriptions. For a diagram, provide a cropped PNG or JPEG in **Tobi Hub → Get help** and approve its preview before sending it to Nemotron.
+- "Read the asset inventory Excel workbook on Google Drive." XLSX and Google Sheets show cell references and stored values on visible sheets. Formulas are never run. Long documents may need several requests.
+- "Save that PowerPoint from Google Drive to my Desktop." Requires approval for each file. The maximum size is 20 MB. Use simple filenames up to 80 characters. Existing copies are preserved. Google Docs, Sheets and Slides export as DOCX, XLSX and PPTX.
 - "sync my SOPs from google drive"
 - "upload Documents/report.pdf to google drive" (asks first)
 - "share it with priya@company.com", or "make a view link for it" (asks first, because someone else will be able to

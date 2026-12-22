@@ -5,6 +5,7 @@ The approval node only calls interrupt(), so nothing is re-run when the graph re
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import TypedDict
 
@@ -44,6 +45,7 @@ class State(TypedDict, total=False):
     understood: str        # one line telling the user what Tobi understood (only when the message needed working out)
     followup: str          # a clicked option: "exact" (use as is) | "choice" (an answer to Tobi's question)
     previous_step: dict    # last structured prompt in this UI session, never parsed from model text
+    ticket_action: tuple   # user-selected follow-up, always scoped to one Ticket ID
     journey: dict          # only the next turn may continue this conversation
     choices: list          # the clickable options under the reply (see agent/choices.py)
     chat_text: str         # the reply as shown next to those options (without a list the buttons repeat)
@@ -90,6 +92,9 @@ def _ticket_proposal(state, title, summary, category="incident", priority="P3",
     from connectors import itsm
     provider = itsm.active()
     where = provider.name if provider else "Tobi Hub on this computer"
+    if provider and provider.id == "servicenow" and not state.get("ticket_action"):
+        from agent.ticket_help import service_draft
+        title, summary = service_draft(title, summary, category)
     notes = [f"{name}: {json.dumps(out, default=str, ensure_ascii=False)[:240]}"
              for name, out in (state.get("diagnostics") or {}).items()]
     args = {"title": redact(title)[0][:120], "summary": redact(summary)[0][:800],
@@ -101,6 +106,9 @@ def _ticket_proposal(state, title, summary, category="incident", priority="P3",
         preview += "\n\nChecks I will include\n" + args["work_notes"]
     if not provider:
         preview += "\n\nOnly saved here. This won't reach your IT team."
+    elif provider.id == "servicenow":
+        preview += ("\n\nI’ll check the description after creation and fill it once if it’s blank. "
+                    "ServiceNow sets the final priority.")
     return {"fix": "raise_ticket", "summary": label, "risk": policy.R1, "diagnosis": diagnosis,
             "what_changes": preview, "steps": [{"domain": "it_request", "tool": "raise_ticket",
                                                 "args": args, "label": label}]}
@@ -193,10 +201,67 @@ def route_node(state: State) -> dict:
     original = request
     history = state.get("history") or []
     followup = state.get("followup")
+    if not secret_found:
+        from agent import cleanup
+        previous = state.get("previous_step") or {}
+        action = cleanup.intent(request, previous)
+        # "Delete my temporary files" and "delete all duplicate files" can resemble a bulk delete.
+        # Only the scoped preview can take this route. A file change still requires a reviewed plan.
+        if action and (not policy.sensitive_reason(request) or
+                       (action[0] in ("temp", "duplicates", "choose") and policy.sensitive_reasons(request) ==
+                        {"Deleting user files is never done by the agent"})):
+            audit.start_task(task_id, request)
+            runner = _runner(state, "computer_use")
+
+            def run(name, args):
+                runner.agent = "storage" if name == "get_disk_usage" else "computer_use"
+                return _run(runner, name, args)
+
+            try:
+                reply = cleanup.handle(action, previous, run)
+            except PolicyError as exc:
+                reply = {"outcome": "refused", "error": str(exc)}
+            return {**reply, "agent": "computer_use", "original_request": request, "tool_calls": runner.calls_made}
     if not secret_found and not policy.sensitive_reason(request):
+        from agent import ticket_followup
+        if ticket_followup.licence_question(request):
+            audit.start_task(task_id, request)
+            return {"agent": "howto", "outcome": "chat",
+                    "question": "I can’t see your live company licence assignments. " +
+                                ticket_followup.guidance({"title": "My software licences"}),
+                    "choices": [choices.send("Check my requests", "Show my ServiceNow tickets"),
+                                choices.send("Ask IT for my licence list", "Raise a ticket for IT about this: "
+                                             "Please confirm which software licences are assigned to my work account "
+                                             "and where I can view them.")]}
+        if (state.get("previous_step") or {}).get("flow") == "ticket_picker" and re.fullmatch(
+                r"(?:still not working|no progress|it works now|yes|no|not fixed|still stuck)[.! ]*", request, re.I):
+            audit.start_task(task_id, request)
+            return {"agent": "it_request", "outcome": "chat", "question":
+                    "Which ticket do you mean? Send its number so I can check the right one.",
+                    "choices": [choices.send("Show my tickets", "Show my ServiceNow tickets")]}
+        action = ticket_followup.parse(request, state.get("previous_step") or {})
+        if action:
+            audit.start_task(task_id, request)
+            audit.log_event(task_id, "route", agent="it_request", detail="ticket follow-up")
+            return {"agent": "it_request", "original_request": request, "ticket_action": action}
+        from agent import meetings
+        if meeting := meetings.route(state, request):
+            return meeting
         reply = _walkthrough(state, request)
         if reply:
             return reply
+    tab = desktop_requests.tab_request(request)
+    if tab and not policy.is_read_only():
+        audit.start_task(task_id, request)
+        audit.log_event(task_id, "route", agent="computer_use", detail="close one browser tab")
+        return {"agent": "computer_use", "cu_choice": tab, "original_request": original,
+                "secret_found": secret_found, "tool_calls": 0}
+    manual = desktop_requests.manual_help(request)
+    if manual:
+        audit.start_task(task_id, request)
+        audit.log_event(task_id, "route", agent="support", detail="manual navigation")
+        return {"agent": "support", "outcome": "chat", "question": manual, "original_request": original,
+                "secret_found": secret_found, "tool_calls": 0, "choices": []}
     request = router.ticket_followup(request, history)
     # Answer capability questions before a rewrite or Autopilot can propose an action.
     reply = capabilities.reply(request, history)
@@ -456,6 +521,11 @@ def _diagnose_printing(state: State) -> dict:
 
 def _service_desk(state: State) -> dict:
     _emit("it_request", "Reading the request")
+    from agent import ticket_followup as follow
+    if state.get("ticket_action"):
+        runner = _runner(state)
+        result = follow.respond(state, runner, _run, _ticket_proposal)
+        return {**result, "tool_calls": runner.calls_made}
     choice = router.ticket_query(state["request"]) or specialists.intake(state["request"])
     audit.log_event(state["task_id"], "proposal", agent="it_request", detail=choice)
     runner = _runner(state)
@@ -480,13 +550,10 @@ def _service_desk(state: State) -> dict:
         detail = runner.ticket_detail or out
         text = _status_text(detail)
         if detail.get("system") == "ServiceNow" and detail.get("ok"):
-            from agent.ticket_help import advice
-            ref = detail["ref"]
-            if choice["action"] == "help":
-                text += "\n\n**What I suggest**\n\n" + advice(detail)
-            else:
-                options.append(choices.send("Help me resolve this", f"Help me resolve {ref}"))
-            options.append(choices.send("My ServiceNow tickets", "Show my ServiceNow tickets"))
+            text, options = follow.present(detail, text, choice["action"])
+            return {"diagnostics": {"tickets": out}, "tool_calls": runner.calls_made,
+                    "outcome": "no_action", "journey": follow.context(detail),
+                    "proposal": {"diagnosis": text, "fix": None, "choices": options}}
     else:
         status = choice.get("filter", "all")
         scope = choice.get("scope", "all")
@@ -532,13 +599,16 @@ def _status_text(out: dict) -> str:
         body = out.get("description")
         if body:
             # Display external text literally. No Markdown links, images or actions from a ticket.
-            text += "\n\n**ServiceNow description**\n\n```\n" + body.replace("```", "ˋˋˋ") + "\n```"
+            heading = ("Saved description on this PC · unavailable in ServiceNow" if out.get("local_description")
+                       else "ServiceNow description")
+            text += f"\n\n**{heading}**\n\n```\n" + body.replace("```", "ˋˋˋ") + "\n```"
         elif not out.get("note"):
             text += "\n\nNo description was available to this account."
+    from agent.ticket_followup import literal
     if out.get("resolution"):
-        text += f"\n\nResolution: {out['resolution']}"
+        text += "\n\nResolution from IT\n\n" + literal(out["resolution"])
     for c in out.get("comments") or []:
-        text += f"\n\n{c.get('by') or 'IT'} wrote ({str(c.get('at') or '')[:16].replace('T', ' ')}): \"{str(c.get('text') or '').strip()[:400]}\""
+        text += "\n\nReply from IT\n\n" + literal(f"{c.get('by') or 'IT'} · {str(c.get('at') or '')[:16]}\n{str(c.get('text') or '')[:400]}")
     if out.get("url"):
         text += f"\n\n[Open it in {out.get('system') or 'the IT portal'}]({out['url']})"
     if out.get("note"):
@@ -563,8 +633,8 @@ def _desktop_app(state: State, choice: dict) -> dict:
         return answer(f"I couldn't check {label} in this Windows session. Please try again.")
     if lookup:
         if result.get("matches"):
-            return answer(f"I found a program matching {label}, but it isn't on my approved app list.",
-                          [choices.ticket(f"Help me open {label}")])
+            return answer(f"I found a program matching {label}. I can’t start it directly. "
+                          "Press the Windows key, type its name and choose the matching app.")
         return answer(f"I couldn't find {label} in the installed programs I can check. "
                       "Is it listed under another name, or did you mean a website?",
                       [choices.send("Search the web", f"Search the web for {key}")])
@@ -687,6 +757,10 @@ def _diagnose_computer_use(state: State) -> dict:
 def gate_node(state: State) -> dict:
     """Policy gate: Python checks tier, allow-lists, read-only mode and the tool budget before anything pauses or runs."""
     proposal = state["proposal"]
+    if proposal["fix"] in ("escalate", "raise_ticket") and desktop_requests.navigation_only(
+            state.get("original_request") or state["request"]):
+        return {"outcome": "chat", "proposal": {}, "question":
+                "I can’t do that directly. Which app and control are you looking at? I can walk you through it."}
     if proposal["fix"] == "escalate":
         proposal = _ticket_proposal(state, state["request"][:100],
                                     f"{state['request']}\n\n{proposal['diagnosis']}",
@@ -733,14 +807,33 @@ def execute_node(state: State) -> dict:
     if state.get("decision") != "approved":
         return {"outcome": "refused", "error": "I need your approval."}
     try:
+        if state["proposal"].get("source_ticket"):
+            from agent import ticket_followup
+            blocked = ticket_followup.recheck(state["proposal"], runner, _run)
+            if blocked:
+                return {**blocked, "tool_calls": runner.calls_made}
+            state = {**state, "tool_calls": runner.calls_made}
+        if state["proposal"]["fix"] in ("calendar_connect", "calendar_remind"):
+            from agent import meetings
+            return meetings.execute(state, runner)
         if state["proposal"]["fix"] == "raise_ticket":
             return _open_ticket(state, runner)
         if state["proposal"]["fix"] == "add_ticket_comment":
             step = state["proposal"]["steps"][0]
             out = _run(runner, step["tool"], step["args"], approved=True)
             if not out.get("ok"):
+                if state["proposal"].get("source_ticket"):
+                    ref = step["args"]["ticket"]
+                    return {"outcome": "chat", "question": f"I couldn’t confirm the comment on {ref}. "
+                            "Check the latest replies before trying again. I haven’t opened another ticket.",
+                            "choices": [choices.send("Check replies", "Status of "+ref)]}
                 return {"outcome": "error", "error": out.get("error", "I couldn't add that comment.")}
             where = out.get("system") or "Tobi Hub on this computer"
+            if state["proposal"].get("source_ticket"):
+                return {"outcome": "chat", "tool_calls": runner.calls_made,
+                        "question": f"I sent your follow-up to {out['ref']} in {where}. "
+                                    "The comment doesn’t automatically reopen the ticket.",
+                        "choices": [choices.send("Check replies", "Status of "+out["ref"])]}
             return {"outcome": "done", "tool_calls": runner.calls_made,
                     "proposal": {"fix": None, "summary": f"Add your comment to {out['ref']} in {where}"}}
     except PolicyError as exc:
@@ -766,6 +859,11 @@ def execute_node(state: State) -> dict:
 def verify_node(state: State) -> dict:
     agent = state["agent"]
     proposal = state.get("proposal") or {}
+    if proposal.get("fix") in ("clean_personal_temp", "recycle_reviewed_copy"):
+        from agent import cleanup
+        runner = _runner(state, "storage")
+        reply = cleanup.finish(proposal, state["fix_results"][0], lambda name, args: _run(runner, name, args))
+        return {**reply, "tool_calls": runner.calls_made}
     if proposal.get("offer") and not proposal.get("recheck"):   # a small extra the user said yes to: nothing to re-check
         ok = all(r.get("ok") is not False for r in state.get("fix_results", []))
         # "done", not "fixed": opening a page is not a verified fix, so no "Done and verified" badge
@@ -807,8 +905,12 @@ def _ticket_line(ticket: dict | None) -> str:
                 "I’ll send it there automatically when the desktop watcher can reach the service.")
     where = f" in {ticket['system']}" if ticket.get("system") and not ticket.get("sync_error") else ""
     link = f" ([open it]({ticket['url']}))" if ticket.get("url") else ""
-    line = (f"I opened ticket **{ticket['ref']}**{where} (priority {ticket['priority']}){link} for the IT team with "
-            "everything I found, so you do not need to explain it again. Ask me \"status of " + ticket["ref"] + "\" any time")
+    line = f"I opened ticket **{ticket['ref']}**{where} (priority {ticket['priority']}){link}."
+    if ticket.get("description_verified") is False:
+        line += " I saved your description here, but couldn’t verify it in ServiceNow. Check the ticket before adding a reply."
+    elif ticket.get("description_verified"):
+        line += " I verified the description in ServiceNow."
+    line += f" Ask me \"status of {ticket['ref']}\" any time"
     if ticket.get("system") and not ticket.get("sync_error"):
         line += ", and I'll tell you here when IT updates it or replies"
     line += "."
@@ -830,7 +932,13 @@ def report_node(state: State) -> dict:
     ticket = state.get("ticket")
     parts = []
     options, shown = state.get("choices") or [], ""
-    if outcome == "escalated" and not proposal:
+    if outcome == "rejected" and proposal.get("fix") in ("clean_personal_temp", "recycle_reviewed_copy"):
+        parts.append("Okay, I left the files in place.")
+    elif outcome == "rejected" and proposal.get("fix") in ("calendar_connect", "calendar_remind"):
+        parts.append("Okay, I haven’t set a reminder." if proposal["fix"] == "calendar_remind" else
+                     "Okay, I haven’t connected Calendar.")
+        options = [choices.send("Check call setup", "Check meeting readiness")]
+    elif outcome == "escalated" and not proposal:
         parts.append(f"I can't do this myself. {state.get('error')}.")
         parts.append(_ticket_line(ticket))
     elif outcome == "escalated":
@@ -878,7 +986,12 @@ def report_node(state: State) -> dict:
                                  "Type \"stop\" any time.")
             else:
                 why = (failed[0].get("error") or failed[0].get("output")) if failed else state.get("verify_note")
-                parts.append(voice.failed(proposal.get("summary", ""), str(why or "")))
+                if any(s.get("tool") == "close_window" and s["args"].get("what") == "tab"
+                       for s in proposal.get("steps", [])):
+                    from tools.windows import TAB_HELP
+                    parts.append(why if why and "×" in why else TAB_HELP)
+                else:
+                    parts.append(voice.failed(proposal.get("summary", ""), str(why or "")))
                 if ticket:
                     parts.append(_ticket_line(ticket))
         else:
@@ -898,6 +1011,8 @@ def report_node(state: State) -> dict:
     if outcome == "not_fixed" and agent != "computer_use":
         options = [choices.ticket(state["request"][:130] + " — " + (proposal.get("summary") or "")[:65] +
                                   ". " + (state.get("verify_note") or "")[:95]), choices.send("What changed?", "What changed?")]
+    if desktop_requests.navigation_only(state.get("original_request") or state.get("request") or ""):
+        options = [c for c in options if not c.get("send", "").lower().startswith("raise a ticket")]
     shown = shown or report
     if state.get("secret_found"):
         warning = ("⚠️ Your message contained what looks like a password or key. I removed it before reading "
